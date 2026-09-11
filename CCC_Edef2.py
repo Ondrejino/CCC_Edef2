@@ -208,18 +208,13 @@ def generuj_mrizku_trace(df_grid, cell_size_m, avg_lat, color_val, color_scale, 
     y_vals[:, 5] = np.nan
     y_flat = y_vals.flatten()
     
+    # Pokud zadáme přímo barevný string (např. 'rgba(34, 197, 94, 0.9)'), použije se absolutně
     if isinstance(color_val, str): fill_color = color_val
     else: 
         norm_val = np.clip((color_val - zmin) / (zmax - zmin) if zmax > zmin else 0, 0, 1)
         fill_color = sample_colorscale(color_scale, [float(norm_val)])[0]
 
     return go.Scatter(x=x_flat, y=y_flat, fill='toself', mode='lines', line=dict(width=0), fillcolor=fill_color, opacity=0.9, name=name, hoverinfo='skip', showlegend=False)
-
-def generuj_kruh_kolem_bodu(lon, lat, polomer_m, avg_lat):
-    if polomer_m <= 0: return [], []
-    lat_f, lon_f = METERS_PER_DEGREE, METERS_PER_DEGREE * np.cos(np.radians(avg_lat))
-    angles = np.linspace(0, 2 * np.pi, 32)
-    return (lon + (polomer_m * np.cos(angles)) / lon_f).tolist(), (lat + (polomer_m * np.sin(angles)) / lat_f).tolist()
 
 # --- 6. BOČNÍ PANEL (UI) ---
 with st.sidebar:
@@ -246,16 +241,15 @@ with st.sidebar:
         min_speed_kmh = st.number_input("Filtr stání (km/h)", value=0.5, step=0.1)
 
         st.header("📍 4. Data pro Kalibraci (Zkoušky)")
-        uploaded_zkousky = st.file_uploader("Nahrát CSV se zkouškami Edef2", type=['csv'])
+        # Přesunuto sem pro globální dosah ve všech záložkách
+        target_min_e = st.number_input("Cílový požadavek Edef2 (MPa)", value=45.0, step=1.0)
         polomer_okoli = st.number_input("Poloměr pro průměr Kb (m)", value=1.0, step=0.1)
+        uploaded_zkousky = st.file_uploader("Nahrát CSV se zkouškami Edef2", type=['csv'])
         
         df_zkousky = pd.DataFrame()
         if uploaded_zkousky is not None:
             try:
-                # Ošetření různých oddělovačů (čárky, středníky, tabulátory) 
                 df_zk = pd.read_csv(uploaded_zkousky, sep=r'[;,\t]', engine='python', on_bad_lines='skip')
-                
-                # Odstranění prázdných mezer v názvech sloupců
                 df_zk.columns = df_zk.columns.astype(str).str.strip().str.replace('"', '').str.replace("'", "")
                 
                 col_nazev = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['nazev', 'id', 'bod'])), df_zk.columns[0])
@@ -272,7 +266,7 @@ with st.sidebar:
                     df_zkousky = df_zk.dropna(subset=['Lat', 'Lon', 'Edef2'])
                     st.success(f"Načteno {len(df_zkousky)} zkoušek Edef2.")
                 else:
-                    st.error(f"Nenalezeny sloupce (Lat, Lon, Edef2). Nalezené sloupce v souboru: {', '.join(df_zk.columns)}")
+                    st.error(f"Nenalezeny sloupce (Lat, Lon, Edef2).")
             except Exception as e:
                 st.error(f"Chyba: {e}")
 
@@ -284,16 +278,15 @@ if uploaded_file is not None:
         avg_lat = df_fwd_vib['drum_lat'].mean()
         df_final_raw = rasterizuj_do_mrizky(df_fwd_vib, grid_size, avg_lat, col_stiff)
         
-        # Ochrana proti NaN chybám při prázdných hodnotách z válce
         df_final = df_final_raw.dropna(subset=['kb']).copy()
         
         if not df_final.empty:
             cos_corr = 1 / np.cos(np.radians(avg_lat))
             map_layout = dict(scaleanchor="x", scaleratio=cos_corr, tickformat=".7f", hoverformat=".7f")
 
-            tab1, tab2, tab3 = st.tabs(["🗺️ 1. Mapa Válce (Kb)", "📈 2. Korelace & Model", "🚧 3. Výsledná mapa (Edef2)"])
+            # Přidána čtvrtá záložka
+            tab1, tab2, tab3, tab4 = st.tabs(["🗺️ 1. Mapa Válce (Kb)", "📈 2. Korelace & Model", "🚧 3. Heatmapa (Edef2)", "🚦 4. Vyhodnocení"])
             
-            # --- ZPRACOVÁNÍ SPÁROVÁNÍ ZKOUŠEK ---
             korelace_data = []
             if not df_zkousky.empty:
                 lat_f, lon_f = METERS_PER_DEGREE, METERS_PER_DEGREE * np.cos(np.radians(avg_lat))
@@ -385,15 +378,14 @@ if uploaded_file is not None:
                     else:
                         st.warning("Pro výpočet modelu jsou potřeba alespoň 2 platné a aktivní zkoušky.")
 
-            # --- TAB 3: MAPA EDEF2 ---
+            # --- TAB 3: HEATMAPA EDEF2 ---
             with tab3:
                 if not model_valid:
                     st.info("Vytvořte nejprve platný kalibrační model v Tabu 2.")
                 else:
-                    st.subheader("Predikovaná Inženýrská Mapa (Edef2 v MPa)")
-                    col1, col2 = st.columns(2)
-                    target_min_e = col1.number_input("Cílové Edef2 (MPa)", value=45.0, step=1.0)
+                    st.subheader("Predikovaná Inženýrská Mapa (Heatmapa Edef2)")
                     
+                    # Výpočet predikce
                     df_final['Edef2_pred'] = (a * df_final['kb']) + b_val
                     
                     fig3 = go.Figure()
@@ -420,8 +412,55 @@ if uploaded_file is not None:
                     fig3.update_layout(yaxis=map_layout, height=700, margin=dict(l=0,r=0,t=0,b=0))
                     fig3.update_xaxes(autorange="reversed")
                     st.plotly_chart(fig3, use_container_width=True)
-                    
                     st.caption(f"Model aplikován s plošnou odchylkou ±{rmse:.2f} MPa. Hodnoty pod limit barevné škály reprezentují riziko nedohutnění.")
+
+            # --- TAB 4: SEMAFOR (Nová klasifikace) ---
+            with tab4:
+                if not model_valid:
+                    st.info("Vytvořte nejprve platný kalibrační model v Tabu 2.")
+                else:
+                    st.subheader("Semafor kvality: Zóna spolehlivosti Edef2")
+                    
+                    limit_down = target_min_e - rmse
+                    limit_up = target_min_e + rmse
+                    
+                    df_red = df_final[df_final['Edef2_pred'] < limit_down]
+                    df_blue = df_final[(df_final['Edef2_pred'] >= limit_down) & (df_final['Edef2_pred'] <= limit_up)]
+                    df_green = df_final[df_final['Edef2_pred'] > limit_up]
+                    
+                    fig4 = go.Figure()
+                    
+                    # Generování vrstev s absolutními barvami
+                    trace_green = generuj_mrizku_trace(df_green, grid_size, avg_lat, 'rgba(34, 197, 94, 0.9)', 'Turbo', 0, 1, "Vyhovuje (Nad limitem)")
+                    trace_blue = generuj_mrizku_trace(df_blue, grid_size, avg_lat, 'rgba(59, 130, 246, 0.9)', 'Turbo', 0, 1, "V toleranci (Nejistota modelu)")
+                    trace_red = generuj_mrizku_trace(df_red, grid_size, avg_lat, 'rgba(239, 68, 68, 0.9)', 'Turbo', 0, 1, "Riziko (Pod limitem)")
+                    
+                    if trace_green:
+                        trace_green.showlegend = True
+                        fig4.add_trace(trace_green)
+                    if trace_blue:
+                        trace_blue.showlegend = True
+                        fig4.add_trace(trace_blue)
+                    if trace_red:
+                        trace_red.showlegend = True
+                        fig4.add_trace(trace_red)
+                    
+                    if not df_kor.empty:
+                        fig4.add_trace(go.Scattergl(
+                            x=df_kor['Lon'], y=df_kor['Lat'], mode='markers+text',
+                            marker=dict(symbol='cross', size=12, color='white', line=dict(color='black', width=1)),
+                            text=df_kor['ID'], textposition="top right", textfont=dict(color="black", size=12, weight="bold"),
+                            hovertext=df_kor['Edef2'].astype(str) + " MPa", name="Zkoušky", showlegend=False
+                        ))
+                    
+                    fig4.update_layout(yaxis=map_layout, height=700, margin=dict(l=0,r=0,t=0,b=0), showlegend=True, legend=dict(yanchor="top", y=0.99, xanchor="left", x=0.01))
+                    fig4.update_xaxes(autorange="reversed")
+                    st.plotly_chart(fig4, use_container_width=True)
+                    
+                    st.markdown(f"**Vysvětlivky (Cílový požadavek = {target_min_e} MPa | Odchylka = ±{rmse:.1f} MPa):**\n"
+                                f"* 🟩 **Zelená (Vyhovuje):** Hodnoty **> {limit_up:.1f} MPa** (Spolehlivě nad požadavkem i s ohledem na chybu modelu)\n"
+                                f"* 🟦 **Modrá (Pásmo nejistoty):** Hodnoty **od {limit_down:.1f} do {limit_up:.1f} MPa** (Pohybuje se kolem požadavku v rámci odchylky)\n"
+                                f"* 🟥 **Červená (Riziko):** Hodnoty **< {limit_down:.1f} MPa** (Spolehlivě pod limitem)")
 
     else:
         st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy vpřed).")
