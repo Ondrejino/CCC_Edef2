@@ -210,7 +210,6 @@ def generuj_mrizku_trace(df_grid, cell_size_m, avg_lat, color_val, color_scale, 
     
     if isinstance(color_val, str): fill_color = color_val
     else: 
-        # Zajištění bezpečného převodu barvy
         norm_val = np.clip((color_val - zmin) / (zmax - zmin) if zmax > zmin else 0, 0, 1)
         fill_color = sample_colorscale(color_scale, [float(norm_val)])[0]
 
@@ -253,7 +252,12 @@ with st.sidebar:
         df_zkousky = pd.DataFrame()
         if uploaded_zkousky is not None:
             try:
-                df_zk = pd.read_csv(uploaded_zkousky, sep=None, engine='python')
+                # Ošetření různých oddělovačů (čárky, středníky, tabulátory) 
+                df_zk = pd.read_csv(uploaded_zkousky, sep=r'[;,\t]', engine='python', on_bad_lines='skip')
+                
+                # Odstranění prázdných mezer v názvech sloupců
+                df_zk.columns = df_zk.columns.astype(str).str.strip().str.replace('"', '').str.replace("'", "")
+                
                 col_nazev = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['nazev', 'id', 'bod'])), df_zk.columns[0])
                 col_lat_zk = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['lat', 'y'])), None)
                 col_lon_zk = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['lon', 'x'])), None)
@@ -264,11 +268,11 @@ with st.sidebar:
                     df_zk['Lat'] = pd.to_numeric(df_zk['Lat'].astype(str).str.replace(',', '.'), errors='coerce')
                     df_zk['Lon'] = pd.to_numeric(df_zk['Lon'].astype(str).str.replace(',', '.'), errors='coerce')
                     df_zk['Edef2'] = pd.to_numeric(df_zk['Edef2'].astype(str).str.replace(',', '.'), errors='coerce')
-                    df_zk['Aktivní'] = True # Checkbox pro vypnutí anomálií
+                    df_zk['Aktivní'] = True 
                     df_zkousky = df_zk.dropna(subset=['Lat', 'Lon', 'Edef2'])
                     st.success(f"Načteno {len(df_zkousky)} zkoušek Edef2.")
                 else:
-                    st.error("Nenalezeny sloupce (Lat, Lon, Edef2).")
+                    st.error(f"Nenalezeny sloupce (Lat, Lon, Edef2). Nalezené sloupce v souboru: {', '.join(df_zk.columns)}")
             except Exception as e:
                 st.error(f"Chyba: {e}")
 
@@ -280,7 +284,7 @@ if uploaded_file is not None:
         avg_lat = df_fwd_vib['drum_lat'].mean()
         df_final_raw = rasterizuj_do_mrizky(df_fwd_vib, grid_size, avg_lat, col_stiff)
         
-        # EXTRÉMNĚ DŮLEŽITÉ: Vyčištění prázdných hodnot (ochrana proti NaN chybám)
+        # Ochrana proti NaN chybám při prázdných hodnotách z válce
         df_final = df_final_raw.dropna(subset=['kb']).copy()
         
         if not df_final.empty:
@@ -311,24 +315,21 @@ if uploaded_file is not None:
             
             df_kor = pd.DataFrame(korelace_data)
 
-            # --- TAB 1: SUROVÁ MAPA KB (Použití původní logiky Bins) ---
+            # --- TAB 1: SUROVÁ MAPA KB ---
             with tab1:
                 st.subheader("Finální povrchová tuhost (Poslední vibrační pojezdy vpřed)")
                 fig1 = go.Figure()
                 
-                # Výpočet rozsahů bez vlivu NaN
                 zmin, zmax = np.nanpercentile(df_final['kb'], 5), np.nanpercentile(df_final['kb'], 95)
                 bins = 15
                 df_final['color_bin_kb'] = np.clip(np.floor((df_final['kb'] - zmin) / (zmax - zmin + 1e-9) * bins), 0, bins - 1)
                 
-                # Vykreslení bleskovou metodou (jeden trace per koš)
                 for b in range(bins):
                     df_bin = df_final[df_final['color_bin_kb'] == b]
                     val_center = zmin + (b + 0.5) * ((zmax - zmin) / bins)
                     trace = generuj_mrizku_trace(df_bin, grid_size, avg_lat, val_center, 'Turbo', zmin, zmax, f"Kb ~{val_center:.0f}")
                     if trace: fig1.add_trace(trace)
                 
-                # Falešný trace pro legendu
                 fig1.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Turbo', cmin=zmin, cmax=zmax, showscale=True, colorbar=dict(title="Kb [-]")), showlegend=False, hoverinfo='none'))
                 
                 if not df_kor.empty:
@@ -384,7 +385,7 @@ if uploaded_file is not None:
                     else:
                         st.warning("Pro výpočet modelu jsou potřeba alespoň 2 platné a aktivní zkoušky.")
 
-            # --- TAB 3: MAPA EDEF2 (Rovněž použití původní Bins logiky) ---
+            # --- TAB 3: MAPA EDEF2 ---
             with tab3:
                 if not model_valid:
                     st.info("Vytvořte nejprve platný kalibrační model v Tabu 2.")
@@ -393,13 +394,11 @@ if uploaded_file is not None:
                     col1, col2 = st.columns(2)
                     target_min_e = col1.number_input("Cílové Edef2 (MPa)", value=45.0, step=1.0)
                     
-                    # Výpočet predikce
                     df_final['Edef2_pred'] = (a * df_final['kb']) + b_val
                     
                     fig3 = go.Figure()
                     emin, emax = target_min_e - (rmse*2), target_min_e + (rmse*2)
                     
-                    # Binning logiká stejná jako původní 
                     df_final['color_bin_edef'] = np.clip(np.floor((df_final['Edef2_pred'] - emin) / (emax - emin + 1e-9) * bins), 0, bins - 1)
                     
                     for b in range(bins):
@@ -410,7 +409,6 @@ if uploaded_file is not None:
                     
                     fig3.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Viridis', cmin=emin, cmax=emax, showscale=True, colorbar=dict(title="Edef2 [MPa]")), showlegend=False, hoverinfo='none'))
                     
-                    # Zakreslení zkoušek do výsledné mapy
                     if not df_kor.empty:
                         fig3.add_trace(go.Scattergl(
                             x=df_kor['Lon'], y=df_kor['Lat'], mode='markers+text',
