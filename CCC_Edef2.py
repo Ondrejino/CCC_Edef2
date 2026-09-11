@@ -84,7 +84,7 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
     fwd_az, _, _ = geod.inv(df['smooth_lon'].shift(step).bfill().values, df['smooth_lat'].shift(step).bfill().values, df['smooth_lon'].values, df['smooth_lat'].values)
     df['heading'] = fwd_az % 360
     
-    # Detekce směru (1 = vpřed, 2 = vzad)
+    # Detekce směru
     if col_dir in df.columns:
         df['is_reverse'] = df[col_dir].astype(str).str.strip().str.startswith('2')
         df.loc[df['is_reverse'], 'heading'] = (df.loc[df['is_reverse'], 'heading'] + 180) % 360
@@ -110,7 +110,7 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
     
     df_valid = df[df['speed_kmh'] >= min_speed_kmh].copy()
     
-    # --- NOVÁ FILTRACE: Pouze vibrační pojezdy vpřed ---
+    # --- FILTRACE: Pouze vibrační pojezdy VPŘED ---
     df_fwd_vib = df_valid[(df_valid['is_vibrating'] == True) & (df_valid['is_reverse'] == False)].copy()
     
     if not df_fwd_vib.empty:
@@ -173,7 +173,7 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff):
     df_raster = pd.DataFrame(raster_records)
     
     if not df_raster.empty:
-        # PONECHÁNÍ POUZE POSLEDNÍHO ČASOVÉHO ZÁZNAMU V BUŇCE (Finální zhutnění)
+        # PONECHÁNÍ POUZE POSLEDNÍHO ČASOVÉHO ZÁZNAMU V BUŇCE
         idx_last = df_raster.groupby(['grid_x_m', 'grid_y_m'])['time'].idxmax()
         df_final = df_raster.loc[idx_last].copy().reset_index(drop=True)
         
@@ -182,13 +182,17 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff):
         return df_final
     return pd.DataFrame()
 
-# --- 5. POMOCNÉ VYKRESLOVACÍ FUNKCE ---
-def generuj_mrizku_trace(df_grid, cell_size_m, avg_lat, color_col, color_scale, zmin, zmax, name, hover_template=None):
+# --- PŮVODNÍ SUPER-RYCHLÁ METODA VYKRESLENÍ (Bins) ---
+def generuj_mrizku_trace(df_grid, cell_size_m, avg_lat, color_val, color_scale, zmin, zmax, name):
     if df_grid.empty: return None
-    lat_f, lon_f = METERS_PER_DEGREE, METERS_PER_DEGREE * np.cos(np.radians(avg_lat))
-    dx, dy = (cell_size_m / 2) / lon_f, (cell_size_m / 2) / lat_f
+    
+    lat_f = METERS_PER_DEGREE
+    lon_f = METERS_PER_DEGREE * np.cos(np.radians(avg_lat))
+    dx = (cell_size_m / 2) / lon_f
+    dy = (cell_size_m / 2) / lat_f
     
     lons, lats = df_grid['cell_lon'].values, df_grid['cell_lat'].values
+    
     c1x, c1y = lons + dx, lats + dy
     c2x, c2y = lons + dx, lats - dy
     c3x, c3y = lons - dx, lats - dy
@@ -197,23 +201,20 @@ def generuj_mrizku_trace(df_grid, cell_size_m, avg_lat, color_col, color_scale, 
     x_vals = np.empty((len(c1x), 6))
     x_vals[:, 0], x_vals[:, 1], x_vals[:, 2], x_vals[:, 3], x_vals[:, 4] = c1x, c2x, c3x, c4x, c1x
     x_vals[:, 5] = np.nan
+    x_flat = x_vals.flatten()
     
     y_vals = np.empty((len(c1y), 6))
     y_vals[:, 0], y_vals[:, 1], y_vals[:, 2], y_vals[:, 3], y_vals[:, 4] = c1y, c2y, c3y, c4y, c1y
     y_vals[:, 5] = np.nan
+    y_flat = y_vals.flatten()
     
-    # Výpočet barev pro buňky (simulace fillcolor array)
-    norm_vals = np.clip((df_grid[color_col].values - zmin) / (zmax - zmin + 1e-9), 0, 1)
-    colors = [sample_colorscale(color_scale, [v])[0] for v in norm_vals]
-    
-    traces = []
-    for i in range(len(x_vals)):
-        traces.append(go.Scatter(
-            x=x_vals[i], y=y_vals[i], fill='toself', mode='lines', line=dict(width=0),
-            fillcolor=colors[i], opacity=0.9, name=name, showlegend=False,
-            hoverinfo='text', hovertext=hover_template.format(val=df_grid[color_col].values[i]) if hover_template else None
-        ))
-    return traces
+    if isinstance(color_val, str): fill_color = color_val
+    else: 
+        # Zajištění bezpečného převodu barvy
+        norm_val = np.clip((color_val - zmin) / (zmax - zmin) if zmax > zmin else 0, 0, 1)
+        fill_color = sample_colorscale(color_scale, [float(norm_val)])[0]
+
+    return go.Scatter(x=x_flat, y=y_flat, fill='toself', mode='lines', line=dict(width=0), fillcolor=fill_color, opacity=0.9, name=name, hoverinfo='skip', showlegend=False)
 
 def generuj_kruh_kolem_bodu(lon, lat, polomer_m, avg_lat):
     if polomer_m <= 0: return [], []
@@ -277,7 +278,10 @@ if uploaded_file is not None:
     
     if not df_fwd_vib.empty:
         avg_lat = df_fwd_vib['drum_lat'].mean()
-        df_final = rasterizuj_do_mrizky(df_fwd_vib, grid_size, avg_lat, col_stiff)
+        df_final_raw = rasterizuj_do_mrizky(df_fwd_vib, grid_size, avg_lat, col_stiff)
+        
+        # EXTRÉMNĚ DŮLEŽITÉ: Vyčištění prázdných hodnot (ochrana proti NaN chybám)
+        df_final = df_final_raw.dropna(subset=['kb']).copy()
         
         if not df_final.empty:
             cos_corr = 1 / np.cos(np.radians(avg_lat))
@@ -301,22 +305,30 @@ if uploaded_file is not None:
                             korelace_data.append({'ID': row['ID'], 'Lat': row['Lat'], 'Lon': row['Lon'], 'Edef2': row['Edef2'], 'Kb': val_kb, 'Aktivní': row['Aktivní']})
                     else:
                         idx_min = vzdal.idxmin()
-                        if vzdal[idx_min] < 5.0: # Max 5m tolerance
+                        if vzdal[idx_min] < 5.0:
                             val_kb = df_final.loc[idx_min, 'kb']
                             korelace_data.append({'ID': row['ID'], 'Lat': row['Lat'], 'Lon': row['Lon'], 'Edef2': row['Edef2'], 'Kb': val_kb, 'Aktivní': row['Aktivní']})
             
             df_kor = pd.DataFrame(korelace_data)
 
-            # --- TAB 1: SUROVÁ MAPA KB ---
+            # --- TAB 1: SUROVÁ MAPA KB (Použití původní logiky Bins) ---
             with tab1:
-                st.subheader("Finální povrchová tuhost (Pouze poslední vibrační pojezdy vpřed)")
+                st.subheader("Finální povrchová tuhost (Poslední vibrační pojezdy vpřed)")
                 fig1 = go.Figure()
                 
-                zmin, zmax = np.percentile(df_final['kb'], 5), np.percentile(df_final['kb'], 95)
-                traces1 = generuj_mrizku_trace(df_final, grid_size, avg_lat, 'kb', 'Turbo', zmin, zmax, "Kb", "Kb: {val:.1f}")
-                for t in traces1: fig1.add_trace(t)
+                # Výpočet rozsahů bez vlivu NaN
+                zmin, zmax = np.nanpercentile(df_final['kb'], 5), np.nanpercentile(df_final['kb'], 95)
+                bins = 15
+                df_final['color_bin_kb'] = np.clip(np.floor((df_final['kb'] - zmin) / (zmax - zmin + 1e-9) * bins), 0, bins - 1)
                 
-                # Falešný trace pro zobrazení legendy (colorbar)
+                # Vykreslení bleskovou metodou (jeden trace per koš)
+                for b in range(bins):
+                    df_bin = df_final[df_final['color_bin_kb'] == b]
+                    val_center = zmin + (b + 0.5) * ((zmax - zmin) / bins)
+                    trace = generuj_mrizku_trace(df_bin, grid_size, avg_lat, val_center, 'Turbo', zmin, zmax, f"Kb ~{val_center:.0f}")
+                    if trace: fig1.add_trace(trace)
+                
+                # Falešný trace pro legendu
                 fig1.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Turbo', cmin=zmin, cmax=zmax, showscale=True, colorbar=dict(title="Kb [-]")), showlegend=False, hoverinfo='none'))
                 
                 if not df_kor.empty:
@@ -333,51 +345,46 @@ if uploaded_file is not None:
 
             # --- TAB 2: REGRESE A KORELACE ---
             model_valid = False
-            a, b, r2, rmse = 0, 0, 0, 0
+            a, b_val, r2, rmse = 0, 0, 0, 0
             
             with tab2:
                 if df_kor.empty:
                     st.info("Nahrajte data o zkouškách v bočním panelu pro zobrazení modelu.")
                 else:
                     st.subheader("Kalibrační model: Válec vs. Zkoušky")
-                    
-                    # Interaktivní tabulka pro vypínání outlierů
                     st.markdown("**Správa zkoušek (vypněte anomálie):**")
                     edited_kor = st.data_editor(df_kor, hide_index=True, use_container_width=True)
-                    
-                    active_data = edited_kor[edited_kor['Aktivní'] == True]
+                    active_data = edited_kor[edited_kor['Aktivní'] == True].dropna(subset=['Kb', 'Edef2'])
                     
                     if len(active_data) >= 2:
                         x = active_data['Kb'].values
                         y = active_data['Edef2'].values
                         
                         slope, intercept, r_value, p_value, std_err = linregress(x, y)
-                        a, b = slope, intercept
+                        a, b_val = slope, intercept
                         r2 = r_value**2
-                        y_pred = a * x + b
+                        y_pred = a * x + b_val
                         rmse = np.sqrt(np.mean((y - y_pred)**2))
                         model_valid = True
                         
-                        st.success(f"**Rovnice:** Edef2 = {a:.3f} * Kb + {b:.2f} &nbsp;&nbsp;|&nbsp;&nbsp; **R²:** {r2:.3f} &nbsp;&nbsp;|&nbsp;&nbsp; **Prům. odchylka (RMSE):** ±{rmse:.2f} MPa")
+                        st.success(f"**Rovnice:** Edef2 = {a:.3f} * Kb + {b_val:.2f} &nbsp;&nbsp;|&nbsp;&nbsp; **R²:** {r2:.3f} &nbsp;&nbsp;|&nbsp;&nbsp; **Prům. odchylka (RMSE):** ±{rmse:.2f} MPa")
                         
                         fig2 = go.Figure()
-                        # Body
                         fig2.add_trace(go.Scatter(x=active_data['Kb'], y=active_data['Edef2'], mode='markers', name='Aktivní zkoušky', text=active_data['ID'], marker=dict(size=12, color='blue')))
                         
                         inactive_data = edited_kor[edited_kor['Aktivní'] == False]
                         if not inactive_data.empty:
                             fig2.add_trace(go.Scatter(x=inactive_data['Kb'], y=inactive_data['Edef2'], mode='markers', name='Vyřazené', text=inactive_data['ID'], marker=dict(size=10, color='red', symbol='x')))
                         
-                        # Regresní přímka
                         x_line = np.array([x.min() * 0.9, x.max() * 1.1])
-                        fig2.add_trace(go.Scatter(x=x_line, y=a * x_line + b, mode='lines', name='Trend', line=dict(color='green', dash='dash')))
+                        fig2.add_trace(go.Scatter(x=x_line, y=a * x_line + b_val, mode='lines', name='Trend', line=dict(color='green', dash='dash')))
                         
                         fig2.update_layout(xaxis_title="Hodnota Válce (Kb)", yaxis_title="Naměřené Edef2 (MPa)", height=500)
                         st.plotly_chart(fig2, use_container_width=True)
                     else:
-                        st.warning("Pro výpočet modelu jsou potřeba alespoň 2 aktivní zkoušky.")
+                        st.warning("Pro výpočet modelu jsou potřeba alespoň 2 platné a aktivní zkoušky.")
 
-            # --- TAB 3: MAPA EDEF2 ---
+            # --- TAB 3: MAPA EDEF2 (Rovněž použití původní Bins logiky) ---
             with tab3:
                 if not model_valid:
                     st.info("Vytvořte nejprve platný kalibrační model v Tabu 2.")
@@ -386,21 +393,37 @@ if uploaded_file is not None:
                     col1, col2 = st.columns(2)
                     target_min_e = col1.number_input("Cílové Edef2 (MPa)", value=45.0, step=1.0)
                     
-                    df_final['Edef2_pred'] = (a * df_final['kb']) + b
+                    # Výpočet predikce
+                    df_final['Edef2_pred'] = (a * df_final['kb']) + b_val
                     
                     fig3 = go.Figure()
                     emin, emax = target_min_e - (rmse*2), target_min_e + (rmse*2)
                     
-                    traces3 = generuj_mrizku_trace(df_final, grid_size, avg_lat, 'Edef2_pred', 'Viridis', emin, emax, "Edef2", "Edef2: {val:.1f} MPa")
-                    for t in traces3: fig3.add_trace(t)
+                    # Binning logiká stejná jako původní 
+                    df_final['color_bin_edef'] = np.clip(np.floor((df_final['Edef2_pred'] - emin) / (emax - emin + 1e-9) * bins), 0, bins - 1)
+                    
+                    for b in range(bins):
+                        df_bin = df_final[df_final['color_bin_edef'] == b]
+                        val_center = emin + (b + 0.5) * ((emax - emin) / bins)
+                        trace = generuj_mrizku_trace(df_bin, grid_size, avg_lat, val_center, 'Viridis', emin, emax, f"Edef2 ~{val_center:.0f}")
+                        if trace: fig3.add_trace(trace)
                     
                     fig3.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Viridis', cmin=emin, cmax=emax, showscale=True, colorbar=dict(title="Edef2 [MPa]")), showlegend=False, hoverinfo='none'))
+                    
+                    # Zakreslení zkoušek do výsledné mapy
+                    if not df_kor.empty:
+                        fig3.add_trace(go.Scattergl(
+                            x=df_kor['Lon'], y=df_kor['Lat'], mode='markers+text',
+                            marker=dict(symbol='cross', size=12, color='white', line=dict(color='black', width=1)),
+                            text=df_kor['ID'], textposition="top right", textfont=dict(color="black", size=12, weight="bold"),
+                            hovertext=df_kor['Edef2'].astype(str) + " MPa", name="Zkoušky"
+                        ))
                     
                     fig3.update_layout(yaxis=map_layout, height=700, margin=dict(l=0,r=0,t=0,b=0))
                     fig3.update_xaxes(autorange="reversed")
                     st.plotly_chart(fig3, use_container_width=True)
                     
-                    st.caption(f"Model aplikován s plošnou odchylkou ±{rmse:.2f} MPa. Hodnoty pod cílový limit reprezentují riziko nedohutnění.")
+                    st.caption(f"Model aplikován s plošnou odchylkou ±{rmse:.2f} MPa. Hodnoty pod limit barevné škály reprezentují riziko nedohutnění.")
 
     else:
         st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy vpřed).")
