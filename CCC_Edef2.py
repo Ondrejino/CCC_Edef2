@@ -19,7 +19,7 @@ st.set_page_config(page_title="CCC Prediktor Edef2", layout="wide")
 st.title("CCC Prediktor Edef2 (Hybridní metodika pro ČR)")
 st.caption(
     "Prediktivní transformace relativních hodnot válce (tuhost Kb z posledních vibračních pojezdů vpřed) na modul Edef2 "
-    "s jednostranným intervalem predikce, kontrolou kalibračních zón, dvouvrstvou evidencí pojezdů (vpřed/vzad) a orientační vrstvou homogenity."
+    "včetně statistického intervalu predikce, kontroly provozních parametrů stroje a dvouvrstvé evidence pojezdů (vpřed/vzad)."
 )
 
 # --- 2. DATA PARSER ---
@@ -44,12 +44,12 @@ def nacti_surova_data(file_bytes):
     df.columns = df.columns.astype(str).str.strip().str.replace('"', '').str.replace("'", "")
     return df
 
-def najdi_vychozi_sloupec(columns, klicova_slova):
+def najdi_vychozi_sloupec(columns, klicova_slova, fallback_first=True):
     for col in columns:
         for slovo in klicova_slova:
             if slovo in str(col).lower():
                 return col
-    return columns[0] if len(columns) > 0 else None
+    return columns[0] if (fallback_first and len(columns) > 0) else None
 
 def nacti_zkousky_csv(uploaded_zkousky):
     df_zk = pd.read_csv(uploaded_zkousky, sep=r'[;,\t]', engine='python', on_bad_lines='skip')
@@ -71,7 +71,7 @@ def nacti_zkousky_csv(uploaded_zkousky):
     df_zk = df_zk.dropna(subset=['Lat', 'Lon', 'Edef2'])
     return df_zk, None
 
-# --- 3. STATISTICKÉ JÁDRO (INTERVAL PREDIKCE + DIAGNOSTIKA RVS) ---
+# --- 3. STATISTICKÉ JÁDRO (INTERVAL PREDIKCE + DIAGNOSTIKA) ---
 def spocitej_model_z_dat(x, y):
     n = len(x)
     if n < 3:
@@ -135,8 +135,8 @@ def najdi_cilove_kb(target_e, model, conf_level):
 
 def vyhodnot_konvergenci_pojezdu(df_grid):
     """
-    Orientační kontrola konvergence hutnění (inspirováno RVS: přírůstek < 5 % na 1 reálný pojezd).
-    Tuhost Kb bere pouze z pojezdů vpřed, ale normalizuje přes reálný počet pojezdů delta_passes (včetně couvání).
+    Orientační kontrola konvergence hutnění (přírůstek < 5 % na 1 reálný pojezd).
+    Tuhost Kb bere pouze z pojezdů vpřed, ale normalizuje přes skutečný počet pojezdů delta_passes (včetně couvání).
     """
     n_total = len(df_grid)
     df_paired = df_grid.dropna(subset=['kb_prev', 'delta_passes'])
@@ -193,12 +193,71 @@ def odhadni_rozmery_useku(df_grid, grid_size, avg_lat):
     spans = np.ptp(proj, axis=0) + grid_size
     return float(np.max(spans)), float(np.min(spans))
 
-def klasifikuj_zonu_kb(val_kb, q33, q67):
-    if val_kb <= q33:
+def klasifikuj_zonu_kb(val_kb, t1, t2):
+    """Klasifikace do tří rovnoměrných třetin efektivního rozsahu Kb (5.–95. percentil plochy)."""
+    if val_kb <= t1:
         return "Nízké (○)"
-    elif val_kb <= q67:
+    elif val_kb <= t2:
         return "Střední (◇)"
     return "Vysoké (△)"
+
+def zobraz_kontrolu_provozu(diag, target_speed_kmh, speed_tol_kmh, vib_tol_pct, vib_trim_s, col_jump, jump_thresh, aktivni_filtr):
+    """Přehledný diagnostický blok kvality strojních dat (čas, krok záznamu, rychlost, vibrace, odskok)."""
+    if not diag:
+        return
+
+    with st.expander("🛡️ Kontrola provozních parametrů stroje a kvality dat", expanded=(diag["n_warnings"] > 0)):
+        radky = [
+            {
+                "Kontrolní parametr": "1. Časový rozsah (stálost vlhkosti – 1 den)",
+                "Limit / Cíl": "1 kalendářní den",
+                "Naměřeno v datech": f"{diag['n_days']} den/dnů ({diag['span_hours']:.1f} h)",
+                "Stav": "✅ OK" if diag["n_days"] <= 1 else "⚠️ Vícedenní data (riziko změny vlhkosti)"
+            },
+            {
+                "Kontrolní parametr": "2. Prostorový krok záznamu (ČSN P CEN/TS 17006)",
+                "Limit / Cíl": "≤ 0,50 m",
+                "Naměřeno v datech": f"medián {diag['median_step_m']:.2f} m (Ø {diag['mean_step_m']:.2f} m)",
+                "Stav": "✅ OK" if diag["median_step_m"] <= 0.50 else "⚠️ Nad limitem normy (0,50 m)"
+            },
+            {
+                "Kontrolní parametr": "3. Stálost pojezdové rychlosti",
+                "Limit / Cíl": f"{target_speed_kmh:.1f} ± {speed_tol_kmh:.1f} km/h",
+                "Naměřeno v datech": f"Ø {diag['speed_mean']:.2f} ± {diag['speed_std']:.2f} km/h ({diag['pct_speed_out']:.1f} % mimo)",
+                "Stav": "✅ OK" if diag["pct_speed_out"] <= 10.0 else f"⚠️ {diag['pct_speed_out']:.1f} % mimo toleranci"
+            },
+            {
+                "Kontrolní parametr": "4. Stálost vibrace (amplituda / frekvence)",
+                "Limit / Cíl": f"medián ± {vib_tol_pct:.0f} %",
+                "Naměřeno v datech": f"med. {diag['vib_median']:.2f} ({diag['pct_vib_out']:.1f} % mimo; náběh/doběh {diag['pct_vib_edge']:.1f} %)",
+                "Stav": "✅ OK" if diag["pct_vib_out"] <= 5.0 else f"⚠️ Kolísání vibrace ({diag['pct_vib_out']:.1f} %)"
+            },
+            {
+                "Kontrolní parametr": "5. Detekce dvojitého odskoku (RMV / Jump)",
+                "Limit / Cíl": f"≤ {jump_thresh:.1f}" if col_jump is not None else "Sloupec není v CSV",
+                "Naměřeno v datech": (
+                    f"{diag['pct_jump']:.1f} % záznamů nad prahem (max {diag['jump_max']:.1f})"
+                    if col_jump is not None else "Chybí sloupec – nutno ověřit provozně"
+                ),
+                "Stav": (
+                    "⚠️ Není v datech" if col_jump is None
+                    else ("✅ Bez odskoku" if diag["pct_jump"] <= 1.0 else f"❌ Detekován odskok ({diag['pct_jump']:.1f} %)")
+                )
+            },
+        ]
+        st.dataframe(pd.DataFrame(radky), hide_index=True, use_container_width=True)
+
+        if aktivni_filtr:
+            st.info(
+                f"**Aktivní provozní filtrace ZAPNUTA:** Odfiltrováno **{diag['n_removed']}** z {diag['n_vib_total']} "
+                f"vibračních záznamů (**{diag['pct_removed']:.1f} %**) – rychlost mimo toleranci, nestabilní vibrace, "
+                f"ořez náběhu/doběhu ({vib_trim_s:.1f} s) a případný dvojitý odskok."
+            )
+        else:
+            st.caption(
+                "Aktivní provozní filtrace je vypnuta (režim čisté diagnostiky – data procházejí pouze základním filtrem stání a vibrace). "
+                "V bočním panelu ji lze zapnout pro automatické vyřazení nestabilních úseků."
+            )
 
 # --- 4. GEODETICKÉ JÁDRO & POLYGONY ---
 def vytvor_geometrii_pasu(df_geom, width_m):
@@ -220,17 +279,27 @@ def vytvor_geometrii_pasu(df_geom, width_m):
 
     return c1_lon, c1_lat, c2_lon, c2_lat, c3_lon, c3_lat, c4_lon, c4_lat
 
-@st.cache_data(show_spinner="Počítám geodetickou kinematiku (všechny vibrační pojezdy vpřed i vzad)...")
-def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_speed, col_dir, offset_fwd, offset_right, min_speed_kmh, roller_width):
+@st.cache_data(show_spinner="Počítám geodetickou kinematiku a provozní diagnostiku...")
+def zpracuj_geodata(
+    df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_speed, col_dir,
+    offset_fwd, offset_right, min_speed_kmh, roller_width,
+    target_speed_kmh=3.4, speed_tol_kmh=1.0, vib_tol_pct=10.0, vib_trim_s=0.0,
+    col_jump=None, jump_thresh=0.5, aktivni_filtr_provozu=False
+):
     df = df_raw.copy()
     for col in [col_lat, col_lon, col_stiff, col_vib]:
-        if col in df.columns:
+        if col is not None and col in df.columns:
             df[col] = pd.to_numeric(df[col].astype(str).str.replace(',', '.'), errors='coerce')
+
+    if col_jump is not None and col_jump in df.columns:
+        df['_jump_val'] = pd.to_numeric(df[col_jump].astype(str).str.replace(',', '.'), errors='coerce')
+    else:
+        df['_jump_val'] = np.nan
 
     df['parsed_time'] = pd.to_datetime(df[col_time].astype(str).str.replace(' GMT', ''), utc=True, format='mixed', errors='coerce')
     df = df.dropna(subset=[col_lat, col_lon, 'parsed_time']).sort_values('parsed_time').reset_index(drop=True)
     if len(df) < 5:
-        return pd.DataFrame()
+        return pd.DataFrame(), {}
 
     geod = Geod(ellps="WGS84")
     df['smooth_lon'] = df[col_lon].rolling(5, min_periods=1, center=True).mean()
@@ -260,11 +329,96 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
         df['speed_kmh'] = (dist_initial / df['dt']) * 3.6
         df['speed_kmh'] = df['speed_kmh'].rolling(3, min_periods=1, center=True).mean()
 
-    df['is_vibrating'] = pd.to_numeric(df[col_vib].astype(str).str.replace(',', '.'), errors='coerce').fillna(0) > 0.1
+    vib_vals_all = pd.to_numeric(df[col_vib].astype(str).str.replace(',', '.'), errors='coerce').fillna(0.0)
+    df['vib_val'] = vib_vals_all
+    df['is_vibrating'] = vib_vals_all > 0.1
 
-    # Ponecháváme všechny vibrační pojezdy (vpřed i vzad); filtrování Kb pouze na vpřed proběhne v rasterizaci
+    # Detekce okrajů vibračních sekvencí (náběh / doběh vibrace)
+    new_seg = (df['is_vibrating'] != df['is_vibrating'].shift()).fillna(True) | (df['dt'] > 5.0)
+    df['_vib_seg'] = new_seg.cumsum()
+    seg_t0 = df.groupby('_vib_seg')['parsed_time'].transform('min')
+    seg_t1 = df.groupby('_vib_seg')['parsed_time'].transform('max')
+    t_from_start = (df['parsed_time'] - seg_t0).dt.total_seconds()
+    t_to_end = (seg_t1 - df['parsed_time']).dt.total_seconds()
+    df['is_vib_edge'] = df['is_vibrating'] & ((t_from_start < vib_trim_s) | (t_to_end < vib_trim_s)) if vib_trim_s > 0 else False
+
+    # Základní filtr: rychlost nad stáním a zapnutá vibrace (vpřed i vzad)
     df_valid = df[df['speed_kmh'] >= min_speed_kmh].copy()
     df_vib = df_valid[df_valid['is_vibrating'] == True].copy()
+
+    if df_vib.empty:
+        return pd.DataFrame(), {}
+
+    # Výpočet provozní diagnostiky nad vibračními daty
+    n_vib_total = len(df_vib)
+    n_days = int(df_vib['parsed_time'].dt.date.nunique())
+    span_hours = float((df_vib['parsed_time'].max() - df_vib['parsed_time'].min()).total_seconds() / 3600.0)
+
+    _, _, dist_raw_vib = geod.inv(
+        df_vib['drum_lon'].shift().bfill().values, df_vib['drum_lat'].shift().bfill().values,
+        df_vib['drum_lon'].values, df_vib['drum_lat'].values
+    )
+    dt_vib = df_vib['parsed_time'].diff().dt.total_seconds().fillna(999.0)
+    cont_steps = dist_raw_vib[(dt_vib > 0.05) & (dt_vib <= 5.0)]
+    median_step_m = float(np.median(cont_steps)) if len(cont_steps) > 0 else 0.0
+    mean_step_m = float(np.mean(cont_steps)) if len(cont_steps) > 0 else 0.0
+
+    speed_mean = float(df_vib['speed_kmh'].mean())
+    speed_std = float(df_vib['speed_kmh'].std(ddof=0))
+    speed_out_mask = (df_vib['speed_kmh'] - target_speed_kmh).abs() > speed_tol_kmh
+    pct_speed_out = float(100.0 * speed_out_mask.mean())
+
+    vib_median = float(df_vib['vib_val'].median())
+    if vib_median > 0:
+        vib_out_mask = (df_vib['vib_val'] - vib_median).abs() > (vib_tol_pct / 100.0) * vib_median
+    else:
+        vib_out_mask = pd.Series(False, index=df_vib.index)
+    pct_vib_out = float(100.0 * vib_out_mask.mean())
+    pct_vib_edge = float(100.0 * df_vib['is_vib_edge'].mean())
+
+    if col_jump is not None and col_jump in df.columns:
+        jump_mask = df_vib['_jump_val'].fillna(0.0) > jump_thresh
+        pct_jump = float(100.0 * jump_mask.mean())
+        jump_max = float(df_vib['_jump_val'].max()) if df_vib['_jump_val'].notna().any() else 0.0
+    else:
+        jump_mask = pd.Series(False, index=df_vib.index)
+        pct_jump = 0.0
+        jump_max = 0.0
+
+    # Volitelná aktivní filtrace provozních anomálií
+    if aktivni_filtr_provozu:
+        keep_mask = (~speed_out_mask) & (~vib_out_mask) & (~df_vib['is_vib_edge']) & (~jump_mask)
+        n_removed = int((~keep_mask).sum())
+        df_vib = df_vib[keep_mask].copy()
+    else:
+        n_removed = 0
+
+    n_warnings = (
+        int(n_days > 1)
+        + int(median_step_m > 0.50)
+        + int(pct_speed_out > 10.0)
+        + int(pct_vib_out > 5.0)
+        + int(col_jump is not None and pct_jump > 1.0)
+    )
+
+    diag = {
+        "n_vib_total": n_vib_total,
+        "n_removed": n_removed,
+        "pct_removed": float(100.0 * n_removed / n_vib_total) if n_vib_total > 0 else 0.0,
+        "n_days": n_days,
+        "span_hours": span_hours,
+        "median_step_m": median_step_m,
+        "mean_step_m": mean_step_m,
+        "speed_mean": speed_mean,
+        "speed_std": speed_std,
+        "pct_speed_out": pct_speed_out,
+        "vib_median": vib_median,
+        "pct_vib_out": pct_vib_out,
+        "pct_vib_edge": pct_vib_edge,
+        "pct_jump": pct_jump,
+        "jump_max": jump_max,
+        "n_warnings": n_warnings,
+    }
 
     if not df_vib.empty:
         _, _, dist_valid = geod.inv(df_vib['drum_lon'].shift().bfill().values, df_vib['drum_lat'].shift().bfill().values, df_vib['drum_lon'].values, df_vib['drum_lat'].values)
@@ -276,11 +430,11 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
         df_vib['c3x'], df_vib['c3y'] = c3x, c3y
         df_vib['c4x'], df_vib['c4y'] = c4x, c4y
 
-    return df_vib
+    return df_vib, diag
 
 # --- 5. EXAKTNÍ RASTERIZACE PŘES MATPLOTLIB PATH (DVOUVRSTVÁ HISTORIE POJEZDŮ) ---
 @st.cache_data(show_spinner="Rasterizuji polygony (tuhost z pojezdů vpřed, evidence ze všech pojezdů)...")
-def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0):
+def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=30.0):
     if df.empty:
         return pd.DataFrame()
 
@@ -440,10 +594,16 @@ with st.sidebar:
         col_lat = st.selectbox("Latitude", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['lat'])))
         col_lon = st.selectbox("Longitude", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['lon'])))
         col_stiff = st.selectbox("Tuhost (Kb)", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['stiff', 'kb', 'cmv'])))
-        default_dir = najdi_vychozi_sloupec(df_raw.columns, ['dir', 'smer', 'state'])
+        default_dir = najdi_vychozi_sloupec(df_raw.columns, ['dir', 'smer', 'state'], fallback_first=False)
         col_dir = st.selectbox("Směr (Driving State)", [None] + list(df_raw.columns), index=list(df_raw.columns).index(default_dir) + 1 if default_dir else 0)
-        col_vib = st.selectbox("Vibrace", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['amp', 'freq', 'vib'])))
+        col_vib = st.selectbox("Vibrace (amplituda / frekvence)", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['amp', 'freq', 'vib'])))
         col_speed = st.selectbox("Rychlost", ["Vypočítat z GPS"] + list(df_raw.columns), index=0)
+        default_jump = najdi_vychozi_sloupec(df_raw.columns, ['rmv', 'jump', 'bounce', 'odskok'], fallback_first=False)
+        col_jump = st.selectbox(
+            "Dvojitý odskok – RMV / Jump (nepovinné)", [None] + list(df_raw.columns),
+            index=list(df_raw.columns).index(default_jump) + 1 if default_jump else 0,
+            help="Pokud CSV obsahuje sloupec odskoku běhounu (např. RMV nebo Jump), lze jej diagnostikovat a vyřadit."
+        )
 
         st.header("📐 3. Stroj a Rastrování")
         offset_fwd = st.number_input("Posun antény podélně (m)", value=2.80, step=0.05)
@@ -452,9 +612,23 @@ with st.sidebar:
         grid_size = st.slider("Přesnost Mřížky (m)", 0.2, 1.0, 0.5, 0.1)
         min_speed_kmh = st.number_input("Filtr stání (km/h)", value=0.5, step=0.1)
         min_pass_gap_s = st.number_input(
-            "Min. odstup pojezdů téhož směru (s)", value=15.0, min_value=2.0, step=5.0,
+            "Min. odstup pojezdů téhož směru (s)", value=30.0, min_value=5.0, step=5.0,
             help="Nový pojezd v buňce vzniká při změně směru (vpřed/vzad) nebo po návratu za tento časový odstup."
         )
+
+        with st.expander("🛡️ Kontrola provozních parametrů"):
+            target_speed_kmh = st.number_input("Cílová rychlost válce (km/h)", value=3.4, min_value=0.5, max_value=10.0, step=0.2)
+            speed_tol_kmh = st.number_input("Tolerance rychlosti (± km/h)", value=1.0, min_value=0.2, max_value=5.0, step=0.2)
+            vib_tol_pct = st.number_input("Tolerance vibrace oproti mediánu (± %)", value=10.0, min_value=2.0, max_value=50.0, step=2.0)
+            vib_trim_s = st.number_input(
+                "Ořez náběhu / doběhu vibrace (s)", value=0.0, min_value=0.0, max_value=10.0, step=0.5,
+                help="Vyloučí prvních a posledních X sekund každé vibrační sekvence (při zapnuté aktivní filtraci)."
+            )
+            jump_thresh = st.number_input("Práh dvojitého odskoku (RMV / Jump)", value=0.5, min_value=0.0, step=0.5)
+            aktivni_filtr_provozu = st.checkbox(
+                "Aktivně odfiltrovat nestabilní úseky a odskok", value=False,
+                help="Vypnuto = pouze diagnostika v přehledu. Zapnuto = záznamy mimo toleranci rychlosti/vibrace, náběh a odskok se vyřadí před rasterizací."
+            )
 
         st.header("📍 4. Kalibrace a Požadavky")
         cal_mode = st.radio(
@@ -463,7 +637,7 @@ with st.sidebar:
         )
 
         typ_zkousky = st.selectbox(
-            "Referenční norma počtu zkoušek (RVS)",
+            "Referenční počet zkoušek",
             ["Statická SZZ – Edef2 (dop. min. 9)", "Rázová RZZ – Evd (dop. min. 36)"]
         )
         min_pocet_zkousek = 9 if typ_zkousky.startswith("Statická") else 36
@@ -476,17 +650,17 @@ with st.sidebar:
         conf_level = conf_pct / 100.0
         polomer_okoli = st.number_input("Poloměr pro průměr Kb (m)", value=0.5, step=0.1)
 
-        st.markdown("**Orientační vrstva homogenity (z RVS):**")
+        st.markdown("**Orientační vrstva homogenity (volitelná):**")
         zobrazit_fialovou = st.checkbox(
-            "Zvýraznit vysokou tuhost (fialová)", value=True,
-            help="Informativní podmnožina zelené zóny – neovlivňuje vyhovující výsledek, upozorňuje na kontrast tuhosti, tvrdé podloží nebo riziko double-jumpu."
+            "Zvýraznit vysokou tuhost (fialová)", value=False,
+            help="Volitelná informativní vrstva (vhodná zejména pro dálniční násypy a přechodové oblasti). Nepřekrývá modrou ani červenou zónu."
         )
-        fialova_rezim = "Násobek nominálního Kb (inspirováno RVS)"
+        fialova_rezim = "Nad rozsahem kalibrace (> Kb_max)"
         fialova_nasobek = 1.5
         if zobrazit_fialovou:
             fialova_rezim = st.selectbox(
                 "Práh vysoké tuhosti",
-                ["Násobek nominálního Kb (inspirováno RVS)", "Nad rozsahem kalibrace (> Kb_max)"]
+                ["Nad rozsahem kalibrace (> Kb_max)", "Násobek nominálního Kb (inspirováno RVS)"]
             )
             if fialova_rezim.startswith("Násobek"):
                 fialova_nasobek = st.number_input("Násobek nominálního Kb", value=1.5, min_value=1.1, max_value=3.0, step=0.1)
@@ -534,7 +708,14 @@ with st.sidebar:
 
 # --- 7. HLAVNÍ LOGIKA A VIZUALIZACE ---
 if uploaded_file is not None:
-    df_vib = zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_speed, col_dir, offset_fwd, offset_right, min_speed_kmh, roller_width)
+    df_vib, diag_provozu = zpracuj_geodata(
+        df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_speed, col_dir,
+        offset_fwd, offset_right, min_speed_kmh, roller_width,
+        target_speed_kmh=target_speed_kmh, speed_tol_kmh=speed_tol_kmh,
+        vib_tol_pct=vib_tol_pct, vib_trim_s=vib_trim_s,
+        col_jump=col_jump, jump_thresh=jump_thresh,
+        aktivni_filtr_provozu=aktivni_filtr_provozu
+    )
 
     if not df_vib.empty:
         avg_lat = df_vib['drum_lat'].mean()
@@ -546,7 +727,11 @@ if uploaded_file is not None:
             bins = 15
 
             delka_useku_m, sirka_useku_m = odhadni_rozmery_useku(df_final, grid_size, avg_lat)
-            kb_q33, kb_q67 = np.nanpercentile(df_final['kb'], [33.3, 66.7])
+
+            # Rovnoměrné třetiny efektivního rozsahu Kb (5.–95. percentil plochy) pro poctivou kontrolu pokrytí zón
+            kb_p05, kb_p95 = np.nanpercentile(df_final['kb'], [5.0, 95.0])
+            kb_t1 = kb_p05 + (kb_p95 - kb_p05) / 3.0
+            kb_t2 = kb_p05 + 2.0 * (kb_p95 - kb_p05) / 3.0
 
             tab1, tab2, tab3, tab4 = st.tabs(["🗺️ 1. Mapa Válce (Kb)", "📈 2. Korelace & Model", "🚧 3. Heatmapa (Edef2)", "🚦 4. Vyhodnocení"])
 
@@ -566,7 +751,7 @@ if uploaded_file is not None:
                             korelace_data.append({
                                 'ID': row['ID'], 'Lat': row['Lat'], 'Lon': row['Lon'],
                                 'Edef2': row['Edef2'], 'Kb': val_kb,
-                                'Zóna Kb': klasifikuj_zonu_kb(val_kb, kb_q33, kb_q67),
+                                'Zóna Kb': klasifikuj_zonu_kb(val_kb, kb_t1, kb_t2),
                                 'Aktivní': row['Aktivní']
                             })
                     else:
@@ -576,7 +761,7 @@ if uploaded_file is not None:
                             korelace_data.append({
                                 'ID': row['ID'], 'Lat': row['Lat'], 'Lon': row['Lon'],
                                 'Edef2': row['Edef2'], 'Kb': val_kb,
-                                'Zóna Kb': klasifikuj_zonu_kb(val_kb, kb_q33, kb_q67),
+                                'Zóna Kb': klasifikuj_zonu_kb(val_kb, kb_t1, kb_t2),
                                 'Aktivní': row['Aktivní']
                             })
 
@@ -587,7 +772,7 @@ if uploaded_file is not None:
                 st.subheader("Finální povrchová tuhost (Poslední vibrační pojezdy vpřed)")
 
                 i1, i2, i3, i4 = st.columns(4)
-                i1.metric("Odhadovaná délka úseku", f"{delka_useku_m:.1f} m", "Dop. kalibrační délka ≥ 100 m", delta_color="off")
+                i1.metric("Odhadovaná délka úseku", f"{delka_useku_m:.1f} m", "Min. kalibrační délka 30 m", delta_color="off")
                 i2.metric("Odhadovaná šířka úseku", f"{sirka_useku_m:.1f} m")
                 i3.metric("Střední hodnota Kb (vpřed)", f"{df_final['kb'].mean():.1f} MN/m")
                 i4.metric(
@@ -597,8 +782,13 @@ if uploaded_file is not None:
                     delta_color="off"
                 )
 
+                zobraz_kontrolu_provozu(
+                    diag_provozu, target_speed_kmh, speed_tol_kmh, vib_tol_pct,
+                    vib_trim_s, col_jump, jump_thresh, aktivni_filtr_provozu
+                )
+
                 fig1 = go.Figure()
-                zmin, zmax = np.nanpercentile(df_final['kb'], 5), np.nanpercentile(df_final['kb'], 95)
+                zmin, zmax = kb_p05, kb_p95
                 df_final['color_bin_kb'] = np.clip(np.floor((df_final['kb'] - zmin) / (zmax - zmin + 1e-9) * bins), 0, bins - 1)
 
                 for b in range(bins):
@@ -630,7 +820,10 @@ if uploaded_file is not None:
                         st.info("Nahrajte CSV se zkouškami v bočním panelu pro výpočet kalibrace.")
                     else:
                         st.subheader("Kalibrační model: Válec (Kb) → Predikce Edef2")
-                        st.markdown("**Správa zkoušek (vypněte anomálie; zóny Kb vycházejí z tercilů měřené plochy):**")
+                        st.markdown(
+                            f"**Správa zkoušek** *(zóny Kb podle třetin rozsahu plochy 5.–95. perc.: "
+                            f"Nízké ≤ {kb_t1:.1f} | Střední {kb_t1:.1f}–{kb_t2:.1f} | Vysoké > {kb_t2:.1f} MN/m):*"
+                        )
                         edited_kor = st.data_editor(df_kor, hide_index=True, use_container_width=True, disabled=['Zóna Kb'])
                         active_data = edited_kor[edited_kor['Aktivní'] == True].dropna(subset=['Kb', 'Edef2'])
 
@@ -641,7 +834,7 @@ if uploaded_file is not None:
                             active_model = model
                             kb_nom_t2, kb_safe_t2 = najdi_cilove_kb(target_min_e, active_model, conf_level)
 
-                            # Kontrola náležitostí kalibračního úseku (prvky z RVS)
+                            # Kontrola náležitostí kalibračního pole (sladěno s Kap. 9.3)
                             zony_pocty = active_data['Zóna Kb'].value_counts()
                             n_low = int(zony_pocty.get("Nízké (○)", 0))
                             n_med = int(zony_pocty.get("Střední (◇)", 0))
@@ -657,14 +850,14 @@ if uploaded_file is not None:
                             k2.metric(
                                 "Pokrytí zón Kb (○ / ◇ / △)",
                                 f"{n_low} / {n_med} / {n_high}",
-                                "Všechny 3 zóny pokryty" if (n_low > 0 and n_med > 0 and n_high > 0) else "Chybí některá zóna",
+                                "Všechny 3 zóny pokryty" if (n_low > 0 and n_med > 0 and n_high > 0) else "Chybí některá zóna rozsahu",
                                 delta_color="normal" if (n_low > 0 and n_med > 0 and n_high > 0) else "inverse"
                             )
                             k3.metric(
-                                "Délka úseku (dop. ≥ 100 m)",
+                                "Délka zkušebního pole (min. 30 m)",
                                 f"{delka_useku_m:.1f} m",
-                                "OK" if delka_useku_m >= 100.0 else "Kratší než 100 m",
-                                delta_color="normal" if delka_useku_m >= 100.0 else "inverse"
+                                "OK" if delka_useku_m >= 30.0 else "Pod minimem 30 m",
+                                delta_color="normal" if delka_useku_m >= 30.0 else "inverse"
                             )
                             k4.metric(
                                 "Cílové Kb do kabiny",
@@ -673,15 +866,21 @@ if uploaded_file is not None:
                                 delta_color="off"
                             )
 
-                            # Hodnocení kvality dle třístupňové metodiky
+                            if diag_provozu.get("n_days", 1) > 1:
+                                st.warning(
+                                    f"Kalibrační data z válce pocházejí z **{diag_provozu['n_days']} dnů** ({diag_provozu['span_hours']:.1f} h). "
+                                    f"Pro vyloučení vlivu změny vlhkosti je doporučeno provést kalibraci v jediném dni."
+                                )
+
+                            # Hodnocení kvality dle třístupňové metodiky (Kap. 9.3)
                             if active_model["a"] <= 0:
-                                st.error(f"Záporný nebo nulový sklon regrese (a = {active_model['a']:.3f}) – nelze použít pro hodnocení únosnosti!")
+                                st.error(f"Záporný nebo nulový sklon regrese (a = {active_model['a']:.3f}) – nelze užít pro hodnocení únosnosti!")
                             elif active_model["r2"] >= 0.70 and active_model["p_value"] < 0.05:
-                                st.success("**Stupeň 2 – Vysoká spolehlivost (R² ≥ 0,70):** Vhodné pro řízení cílovou hodnotou Kb, cílenou kontrolu a vyšší redukci bodových zkoušek.")
+                                st.success("**Stupeň 2 – Pokročilá kalibrace (R² ≥ 0,70):** Vhodné pro řízení cílovou hodnotou Kb, cílenou kontrolu a vyšší redukci bodových zkoušek.")
                             elif active_model["r2"] >= 0.50 and active_model["p_value"] < 0.05:
-                                st.info("**Stupeň 1 – Základní kalibrace (0,50 ≤ R² < 0,70):** Vhodné pro plošnou kontrolu homogenity a cílené ověřování v modrém pásmu.")
+                                st.info("**Stupeň 1 – Základní kalibrace (0,50 ≤ R² < 0,70):** Vhodné pro plošnou kontrolu homogenity, cílené ověřování v modrém pásmu a mírnější redukci zkoušek.")
                             else:
-                                st.warning("**Kalibrace nevyhovuje (R² < 0,50 nebo p ≥ 0,05):** Doporučeno použít CCC pouze pro evidenci počtu pojezdů.")
+                                st.warning("**Kalibrace neúspěšná (R² < 0,50 nebo p ≥ 0,05):** Doporučeno kalibraci opakovat nebo užít CCC pouze pro evidenci počtu pojezdů / důkaz technologie.")
 
                             st.markdown(
                                 f"**Rovnice:** `Edef2 = {active_model['a']:.3f} * Kb + {active_model['b']:.2f}` &nbsp;|&nbsp; "
@@ -753,6 +952,13 @@ if uploaded_file is not None:
                                     "vytvoreno": datetime.now().strftime("%Y-%m-%d %H:%M"),
                                     "delka_kalibracniho_useku_m": round(delka_useku_m, 1),
                                     "pokryti_zon_kb": {"nizke": n_low, "stredni": n_med, "vysoke": n_high},
+                                    "provozni_kontrola": {
+                                        "n_days": diag_provozu.get("n_days"),
+                                        "median_step_m": round(diag_provozu.get("median_step_m", 0.0), 3),
+                                        "speed_mean_kmh": round(diag_provozu.get("speed_mean", 0.0), 2),
+                                        "vib_median": round(diag_provozu.get("vib_median", 0.0), 3),
+                                        "aktivni_filtr_provozu": aktivni_filtr_provozu,
+                                    },
                                     "stroj_parametry": {
                                         "offset_fwd": offset_fwd,
                                         "offset_right": offset_right,
@@ -779,8 +985,9 @@ if uploaded_file is not None:
                         if active_model.get("poznamka"):
                             st.caption(f"Poznámka: {active_model['poznamka']} | Vytvořeno: {active_model.get('vytvoreno', '—')}")
 
-                        # Kontrola shody nastavení stroje oproti kalibraci
+                        # Kontrola shody nastavení stroje a provozního režimu oproti kalibraci
                         sp = active_model.get("stroj_parametry", {})
+                        pk = active_model.get("provozni_kontrola", {})
                         diffs = []
                         if sp:
                             if abs(sp.get("offset_fwd", offset_fwd) - offset_fwd) > 1e-3:
@@ -789,8 +996,16 @@ if uploaded_file is not None:
                                 diffs.append(f"příčný offset ({sp['offset_right']} m vs. {offset_right} m)")
                             if abs(sp.get("roller_width", roller_width) - roller_width) > 1e-3:
                                 diffs.append(f"šířka běhounu ({sp['roller_width']} m vs. {roller_width} m)")
+                        if pk:
+                            cal_spd = pk.get("speed_mean_kmh")
+                            if cal_spd is not None and abs(cal_spd - diag_provozu.get("speed_mean", cal_spd)) > speed_tol_kmh:
+                                diffs.append(f"rychlost stroje (kalibrace {cal_spd:.1f} vs. úsek {diag_provozu['speed_mean']:.1f} km/h)")
+                            cal_vib = pk.get("vib_median")
+                            cur_vib = diag_provozu.get("vib_median", 0.0)
+                            if cal_vib and cal_vib > 0 and abs(cal_vib - cur_vib) > (vib_tol_pct / 100.0) * cal_vib:
+                                diffs.append(f"režim vibrace (kalibrace {cal_vib:.2f} vs. úsek {cur_vib:.2f})")
                         if diffs:
-                            st.warning("Nastavení stroje se liší od uložené kalibrace: " + ", ".join(diffs) + ".")
+                            st.warning("Nastavení nebo provozní režim stroje se liší od uložené kalibrace: " + ", ".join(diffs) + ".")
 
                         c1, c2, c3, c4 = st.columns(4)
                         c1.metric("Rovnice", f"{active_model['a']:.2f}·Kb + {active_model['b']:.1f}")
@@ -878,7 +1093,7 @@ if uploaded_file is not None:
                     kb_nom, kb_safe = najdi_cilove_kb(target_min_e, active_model, conf_level)
                     conv = vyhodnot_konvergenci_pojezdu(df_final)
 
-                    # Stanovení prahu orientační fialové vrstvy (vždy podmnožina zelené zóny)
+                    # Stanovení prahu volitelné orientační fialové vrstvy (vždy podmnožina zelené zóny)
                     kb_high_thresh = None
                     kb_high_label = ""
                     if zobrazit_fialovou:
@@ -963,7 +1178,7 @@ if uploaded_file is not None:
                         )
 
                     fig4 = go.Figure()
-                    trace_green = generuj_mrizku_trace(df_green, grid_size, avg_lat, 'rgba(34, 197, 94, 0.9)', 'Turbo', 0, 1, f"Vyhovuje – cílové pásmo ({pct_g:.1f} %)")
+                    trace_green = generuj_mrizku_trace(df_green, grid_size, avg_lat, 'rgba(34, 197, 94, 0.9)', 'Turbo', 0, 1, f"Vyhovuje ({pct_g:.1f} %)")
                     trace_purple = generuj_mrizku_trace(df_purple, grid_size, avg_lat, 'rgba(147, 51, 234, 0.85)', 'Turbo', 0, 1, f"Vyhovuje – vysoká tuhost > {kb_high_thresh:.1f} ({pct_p:.1f} %)") if (zobrazit_fialovou and kb_high_thresh is not None) else None
                     trace_blue = generuj_mrizku_trace(df_blue, grid_size, avg_lat, 'rgba(59, 130, 246, 0.9)', 'Turbo', 0, 1, f"Nejistota – cílená SZZ ({pct_b:.1f} %)")
                     trace_red = generuj_mrizku_trace(df_red, grid_size, avg_lat, 'rgba(239, 68, 68, 0.9)', 'Turbo', 0, 1, f"Riziko – pod limitem ({pct_r:.1f} %)")
@@ -1018,4 +1233,4 @@ if uploaded_file is not None:
         else:
             st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy vpřed s platnou hodnotou Kb).")
     else:
-        st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy).")
+        st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy nebo byla všechna data vyřazena provozním filtrem).")
