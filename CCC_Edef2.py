@@ -16,7 +16,7 @@ METERS_PER_DEGREE = 111320.0
 
 # --- 1. NASTAVENÍ APLIKACE ---
 st.set_page_config(page_title="CCC Prediktor Edef2", layout="wide")
-st.title("CCC Prediktor Edef2 (Hybridní metodika pro ČR)")
+st.title("CCC Prediktor Edef2 (Metodika navržená v rámci diplomové práce)")
 st.caption(
     "Prediktivní transformace relativních hodnot válce (tuhost Kb z posledních vibračních pojezdů vpřed) na modul Edef2 "
     "včetně statistického intervalu predikce, kontroly provozních parametrů stroje a dvouvrstvé evidence pojezdů (vpřed/vzad)."
