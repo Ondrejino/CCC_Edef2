@@ -5,7 +5,7 @@ import plotly.graph_objects as go
 from plotly.colors import sample_colorscale
 from pyproj import Geod
 from matplotlib.path import Path
-from scipy.stats import linregress
+from scipy.stats import linregress, t as student_t
 import io
 import csv
 import json
@@ -15,11 +15,11 @@ from datetime import datetime
 METERS_PER_DEGREE = 111320.0
 
 # --- 1. NASTAVENÍ APLIKACE ---
-st.set_page_config(page_title="CCC Vyhodnocení dle RVS (D. Adam)", layout="wide")
-st.title("CCC Kalibrace a Vyhodnocení (Rakouská metodika RVS 2005)")
+st.set_page_config(page_title="CCC Prediktor Edef2", layout="wide")
+st.title("CCC Prediktor Edef2 (Hybridní metodika pro ČR)")
 st.caption(
-    "Kontinuální kontrola hutnění s kalibrací dle rakouských předpisů (RVS / D. Adam): "
-    "tuhost MV (Kb) hodnocena výhradně z pojezdů vpřed, počet pojezdů a konvergence (< 5 % / pojezd) ze všech vibračních pojezdů (vpřed i vzad)."
+    "Prediktivní transformace relativních hodnot válce (tuhost Kb z posledních vibračních pojezdů vpřed) na modul Edef2 "
+    "s jednostranným intervalem predikce, kontrolou kalibračních zón, dvouvrstvou evidencí pojezdů (vpřed/vzad) a orientační vrstvou homogenity."
 )
 
 # --- 2. DATA PARSER ---
@@ -58,45 +58,37 @@ def nacti_zkousky_csv(uploaded_zkousky):
     col_nazev = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['nazev', 'id', 'bod'])), df_zk.columns[0])
     col_lat_zk = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['lat', 'y'])), None)
     col_lon_zk = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['lon', 'x'])), None)
-    col_ei = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['edef', 'e_def', 'evd', 'e_vd', 'ei', 'e_i', 'modul'])), None)
+    col_edef = next((c for c in df_zk.columns if any(k in str(c).lower() for k in ['edef', 'e_def', 'evd', 'e_vd', 'ei', 'modul'])), None)
 
-    if not (col_lat_zk and col_lon_zk and col_ei):
-        return None, "Nenalezeny povinné sloupce (Lat, Lon, modul Edef2 / Evd / Ei)."
+    if not (col_lat_zk and col_lon_zk and col_edef):
+        return None, "Nenalezeny povinné sloupce (Lat, Lon, Edef2 / Evd)."
 
-    df_zk = df_zk.rename(columns={col_nazev: 'ID', col_lat_zk: 'Lat', col_lon_zk: 'Lon', col_ei: 'Ei'})
+    df_zk = df_zk.rename(columns={col_nazev: 'ID', col_lat_zk: 'Lat', col_lon_zk: 'Lon', col_edef: 'Edef2'})
     df_zk['Lat'] = pd.to_numeric(df_zk['Lat'].astype(str).str.replace(',', '.'), errors='coerce')
     df_zk['Lon'] = pd.to_numeric(df_zk['Lon'].astype(str).str.replace(',', '.'), errors='coerce')
-    df_zk['Ei'] = pd.to_numeric(df_zk['Ei'].astype(str).str.replace(',', '.'), errors='coerce')
+    df_zk['Edef2'] = pd.to_numeric(df_zk['Edef2'].astype(str).str.replace(',', '.'), errors='coerce')
     df_zk['Aktivní'] = True
-    df_zk = df_zk.dropna(subset=['Lat', 'Lon', 'Ei'])
+    df_zk = df_zk.dropna(subset=['Lat', 'Lon', 'Edef2'])
     return df_zk, None
 
-# --- 3. STATISTICKÉ JÁDRO (RAKOUSKÁ METODIKA RVS 2005) ---
-def spocitej_model_rvs(ei_vals, mv_vals):
-    """
-    Lineární regrese dle Grafu 3 (rakouská metodika):
-        MV = a * Ei + b
-    Osa X = průkazní modul Ei (Edef2 nebo Evd), osa Y = hodnota válce MV (např. Kb).
-    """
-    x = np.asarray(ei_vals, dtype=float)
-    y = np.asarray(mv_vals, dtype=float)
+# --- 3. STATISTICKÉ JÁDRO (INTERVAL PREDIKCE + DIAGNOSTIKA RVS) ---
+def spocitej_model_z_dat(x, y):
     n = len(x)
     if n < 3:
-        return None, "Pro výpočet lineární regrese jsou potřeba alespoň 3 aktivní zkoušky (metodika RVS vyžaduje 9 pro SZZ, resp. 36 pro RZZ)."
-
+        return None, "Pro výpočet statistického intervalu predikce jsou potřeba alespoň 3 aktivní zkoušky."
     sxx = float(np.sum((x - np.mean(x)) ** 2))
     if sxx <= 1e-12:
-        return None, "Všechny aktivní zkoušky mají totožnou hodnotu modulu Ei – regresi nelze určit."
+        return None, "Všechny aktivní zkoušky mají totožnou hodnotu Kb – regresi nelze určit."
 
     slope, intercept, r_value, p_value, _ = linregress(x, y)
     y_pred = slope * x + intercept
     residuals = y - y_pred
     sse = float(np.sum(residuals ** 2))
-    se = float(np.sqrt(sse / (n - 2)))
-    rmse = float(np.sqrt(sse / n))
+    se = float(np.sqrt(sse / (n - 2)))        # Nevychýlená směrodatná chyba regrese (df = n - 2)
+    rmse = float(np.sqrt(sse / n))            # RMSE pro porovnání
 
     model = {
-        "metodika": "RVS_2005",
+        "metodika": "CZ_Hybrid_PI",
         "a": float(slope),
         "b": float(intercept),
         "r": float(r_value),
@@ -105,140 +97,89 @@ def spocitej_model_rvs(ei_vals, mv_vals):
         "n": int(n),
         "se": se,
         "rmse": rmse,
-        "ei_min": float(np.min(x)),
-        "ei_max": float(np.max(x)),
-        "mv_min": float(np.min(y)),
-        "mv_max": float(np.max(y)),
+        "x_mean": float(np.mean(x)),
+        "sxx": sxx,
+        "kb_min": float(np.min(x)),
+        "kb_max": float(np.max(x)),
     }
     return model, None
 
-def vypocti_cilove_hodnoty_rvs(target_ei, model):
+def predikuj_s_intervalem(kb_vals, model, conf_level):
     """
-    Odvození cílových hodnot MV z požadovaného minimálního modulu Ei dle Grafu 3:
-      MIN     = MV(0,95 * Ei)
-      ME      = MV(1,05 * Ei)
-      0.8 MIN = 0,8 * MIN
-      MAX     = 1,5 * MIN
+    Vrací predikci Edef2 a jednostrannou dolní/horní mez predikce pro nové jednotlivé pozorování
+    na hladině spolehlivosti conf_level (např. 0.90 = 90 % jednostranná spolehlivost).
     """
+    kb = np.asarray(kb_vals, dtype=float)
+    df_deg = model["n"] - 2
+    t_crit = float(student_t.ppf(conf_level, df_deg))
+
+    y_pred = model["a"] * kb + model["b"]
+    se_pred = model["se"] * np.sqrt(1.0 + (1.0 / model["n"]) + ((kb - model["x_mean"]) ** 2) / model["sxx"])
+    margin = t_crit * se_pred
+
+    y_lower = y_pred - margin
+    y_upper = y_pred + margin
+    return y_pred, y_lower, y_upper, margin, t_crit
+
+def najdi_cilove_kb(target_e, model, conf_level):
+    """Vypočte nominální Kb (střed regrese) a bezpečné cílové Kb (dolní mez predikce = target_e)."""
     if model["a"] <= 0:
-        return None, "Sklon regrese není kladný (a ≤ 0) – model nelze použít pro stanovení cílových hodnot."
+        return None, None
 
-    ei_095 = 0.95 * target_ei
-    ei_105 = 1.05 * target_ei
-    mv_min = model["a"] * ei_095 + model["b"]
-    mv_me = model["a"] * ei_105 + model["b"]
+    kb_nom = (target_e - model["b"]) / model["a"]
+    kb_grid = np.linspace(max(0.0, kb_nom), max(0.0, kb_nom) + max(60.0, 5.0 * (model["kb_max"] - model["kb_min"] + 10.0)), 4000)
+    _, y_low, _, _, _ = predikuj_s_intervalem(kb_grid, model, conf_level)
+    idx_ok = np.where(y_low >= target_e)[0]
+    kb_safe = float(kb_grid[idx_ok[0]]) if len(idx_ok) > 0 else None
+    return float(kb_nom), kb_safe
 
-    if mv_min <= 0:
-        return None, f"Vypočtená hodnota MIN ({mv_min:.2f}) je nekladná – zkontrolujte kalibraci nebo požadovanou hodnotu Ei."
-
-    return {
-        "target_ei": float(target_ei),
-        "ei_095": float(ei_095),
-        "ei_105": float(ei_105),
-        "mv_08min": float(0.8 * mv_min),
-        "mv_min": float(mv_min),
-        "mv_me": float(mv_me),
-        "mv_max": float(1.5 * mv_min),
-    }, None
-
-def vyhodnot_usek_rvs(df_grid, cil):
+def vyhodnot_konvergenci_pojezdu(df_grid):
     """
-    Vyhodnotí všech 5 podmínek rakouské metodiky RVS 2005 nad rastrovanou plochou:
-      1. Střední hodnota MV >= ME (z posledních měřicích pojezdů vpřed)
-      2. 100 % měřených hodnot MV >= 0,8 * MIN
-      3. >= 90 % měřených hodnot MV >= MIN
-      4. Pokud 0,8 * MIN <= min(MV) <= MIN, pak 100 % hodnot musí splnit MV <= MAX (= 1,5 * MIN)
-      5. Přírůstek střední hodnoty MV na 1 reálný hutnicí pojezd < 5 %
-         (zohledňuje skutečný počet pojezdů delta_passes včetně vibračního couvání mezi měřeními vpřed)
+    Orientační kontrola konvergence hutnění (inspirováno RVS: přírůstek < 5 % na 1 reálný pojezd).
+    Tuhost Kb bere pouze z pojezdů vpřed, ale normalizuje přes reálný počet pojezdů delta_passes (včetně couvání).
     """
-    vals = df_grid['kb'].values
-    n_total = len(vals)
-
-    mean_mv = float(np.mean(vals))
-    min_mv = float(np.min(vals))
-    max_mv = float(np.max(vals))
-    pct_ge_08min = float(100.0 * np.mean(vals >= cil["mv_08min"]))
-    pct_ge_min = float(100.0 * np.mean(vals >= cil["mv_min"]))
-    pct_le_max = float(100.0 * np.mean(vals <= cil["mv_max"]))
-
-    # Kritéria 1 až 3
-    c1_ok = mean_mv >= cil["mv_me"]
-    c2_ok = min_mv >= cil["mv_08min"]
-    c3_ok = pct_ge_min >= 90.0
-
-    # Kritérium 4 – podmíněná homogenita horní meze MAX
-    c4_triggered = (cil["mv_08min"] <= min_mv <= cil["mv_min"])
-    if c4_triggered:
-        c4_ok = (max_mv <= cil["mv_max"])
-    elif min_mv > cil["mv_min"]:
-        c4_ok = True
-    else:
-        c4_ok = (max_mv <= cil["mv_max"])
-
-    # Kritérium 5 – přírůstek průměrného MV přepočtený na 1 reálný pojezd (< 5 %)
+    n_total = len(df_grid)
     df_paired = df_grid.dropna(subset=['kb_prev', 'delta_passes'])
     df_paired = df_paired[df_paired['delta_passes'] > 0]
-    c5_paired_pct = float(100.0 * len(df_paired) / n_total) if n_total > 0 else 0.0
-
-    if len(df_paired) > 0 and float(df_paired['kb_prev'].mean()) > 0:
-        c5_available = True
-        c5_mean_last = float(df_paired['kb'].mean())
-        c5_mean_prev = float(df_paired['kb_prev'].mean())
-        c5_avg_delta_passes = float(df_paired['delta_passes'].mean())
-        c5_pct_inc_raw = ((c5_mean_last - c5_mean_prev) / c5_mean_prev) * 100.0
-
-        ratio = c5_mean_last / c5_mean_prev
-        if ratio > 0 and c5_avg_delta_passes > 0:
-            c5_pct_inc_per_pass = ((ratio ** (1.0 / c5_avg_delta_passes)) - 1.0) * 100.0
-        else:
-            c5_pct_inc_per_pass = c5_pct_inc_raw / max(c5_avg_delta_passes, 1.0)
-
-        c5_ok = c5_pct_inc_per_pass < 5.0
-    else:
-        c5_available = False
-        c5_mean_last = None
-        c5_mean_prev = None
-        c5_avg_delta_passes = None
-        c5_pct_inc_raw = None
-        c5_pct_inc_per_pass = None
-        c5_ok = None
-
+    paired_pct = float(100.0 * len(df_paired) / n_total) if n_total > 0 else 0.0
     trailing_rev_pct = float(100.0 * (df_grid['trailing_rev_passes'] > 0).mean()) if n_total > 0 else 0.0
 
-    core_ok = c1_ok and c2_ok and c3_ok and c4_ok
-    if core_ok and c5_available and c5_ok:
-        overall_status = "PASS"
-    elif core_ok and not c5_available:
-        overall_status = "PARTIAL"
-    else:
-        overall_status = "FAIL"
+    if len(df_paired) > 0 and float(df_paired['kb_prev'].mean()) > 0:
+        mean_last = float(df_paired['kb'].mean())
+        mean_prev = float(df_paired['kb_prev'].mean())
+        avg_delta = float(df_paired['delta_passes'].mean())
+        pct_raw = ((mean_last - mean_prev) / mean_prev) * 100.0
+        ratio = mean_last / mean_prev
+        if ratio > 0 and avg_delta > 0:
+            pct_per_pass = ((ratio ** (1.0 / avg_delta)) - 1.0) * 100.0
+        else:
+            pct_per_pass = pct_raw / max(avg_delta, 1.0)
+        return {
+            "available": True,
+            "ok": pct_per_pass < 5.0,
+            "pct_per_pass": pct_per_pass,
+            "pct_raw": pct_raw,
+            "avg_delta_passes": avg_delta,
+            "mean_last": mean_last,
+            "mean_prev": mean_prev,
+            "paired_pct": paired_pct,
+            "trailing_rev_pct": trailing_rev_pct,
+        }
 
     return {
-        "mean_mv": mean_mv,
-        "min_mv": min_mv,
-        "max_mv": max_mv,
-        "pct_ge_08min": pct_ge_08min,
-        "pct_ge_min": pct_ge_min,
-        "pct_le_max": pct_le_max,
-        "c1_ok": c1_ok,
-        "c2_ok": c2_ok,
-        "c3_ok": c3_ok,
-        "c4_triggered": c4_triggered,
-        "c4_ok": c4_ok,
-        "c5_available": c5_available,
-        "c5_ok": c5_ok,
-        "c5_pct_inc_per_pass": c5_pct_inc_per_pass,
-        "c5_pct_inc_raw": c5_pct_inc_raw,
-        "c5_avg_delta_passes": c5_avg_delta_passes,
-        "c5_mean_last": c5_mean_last,
-        "c5_mean_prev": c5_mean_prev,
-        "c5_paired_pct": c5_paired_pct,
+        "available": False,
+        "ok": None,
+        "pct_per_pass": None,
+        "pct_raw": None,
+        "avg_delta_passes": None,
+        "mean_last": None,
+        "mean_prev": None,
+        "paired_pct": paired_pct,
         "trailing_rev_pct": trailing_rev_pct,
-        "overall_status": overall_status,
     }
 
 def odhadni_rozmery_useku(df_grid, grid_size, avg_lat):
-    """Odhadne délku a šířku úseku v metrech pomocí hlavních os (PCA) bez závislosti na azimutu."""
+    """Odhadne délku a šířku úseku v metrech pomocí hlavních os (PCA) nezávisle na azimutu."""
     if len(df_grid) < 2:
         return float(grid_size), float(grid_size)
     lat_f = METERS_PER_DEGREE
@@ -252,10 +193,10 @@ def odhadni_rozmery_useku(df_grid, grid_size, avg_lat):
     spans = np.ptp(proj, axis=0) + grid_size
     return float(np.max(spans)), float(np.min(spans))
 
-def klasifikuj_zonu_mv(val_mv, q33, q67):
-    if val_mv <= q33:
+def klasifikuj_zonu_kb(val_kb, q33, q67):
+    if val_kb <= q33:
         return "Nízké (○)"
-    elif val_mv <= q67:
+    elif val_kb <= q67:
         return "Střední (◇)"
     return "Vysoké (△)"
 
@@ -299,7 +240,7 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
     fwd_az, _, _ = geod.inv(df['smooth_lon'].shift(step).bfill().values, df['smooth_lat'].shift(step).bfill().values, df['smooth_lon'].values, df['smooth_lat'].values)
     df['heading'] = fwd_az % 360
 
-    if col_dir in df.columns:
+    if col_dir is not None and col_dir in df.columns:
         df['is_reverse'] = df[col_dir].astype(str).str.strip().str.startswith('2')
         df.loc[df['is_reverse'], 'heading'] = (df.loc[df['is_reverse'], 'heading'] + 180) % 360
     else:
@@ -321,7 +262,7 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
 
     df['is_vibrating'] = pd.to_numeric(df[col_vib].astype(str).str.replace(',', '.'), errors='coerce').fillna(0) > 0.1
 
-    # Ponecháváme VŠECHNY vibrační pojezdy (vpřed i vzad), aby se spočítal skutečný počet pojezdů a krok mezi měřeními vpřed
+    # Ponecháváme všechny vibrační pojezdy (vpřed i vzad); filtrování Kb pouze na vpřed proběhne v rasterizaci
     df_valid = df[df['speed_kmh'] >= min_speed_kmh].copy()
     df_vib = df_valid[df_valid['is_vibrating'] == True].copy()
 
@@ -338,14 +279,13 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
     return df_vib
 
 # --- 5. EXAKTNÍ RASTERIZACE PŘES MATPLOTLIB PATH (DVOUVRSTVÁ HISTORIE POJEZDŮ) ---
-@st.cache_data(show_spinner="Rasterizuji polygony a páruji pojezdy vpřed/vzad...")
+@st.cache_data(show_spinner="Rasterizuji polygony (tuhost z pojezdů vpřed, evidence ze všech pojezdů)...")
 def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0):
     if df.empty:
         return pd.DataFrame()
 
     df_work = df[['c1x', 'c1y', 'c2x', 'c2y', 'c3x', 'c3y', 'c4x', 'c4y', col_stiff, 'parsed_time', 'is_reverse']].copy()
     df_work.columns = ['c1x', 'c1y', 'c2x', 'c2y', 'c3x', 'c3y', 'c4x', 'c4y', 'kb', 'time', 'is_reverse']
-    # Pro pojezdy vzad nemusí být Kb přítomné – neshazujeme je předem, aby nechyběly v počtu pojezdů
     if df_work.empty:
         return pd.DataFrame()
 
@@ -398,18 +338,15 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0)
         'is_reverse': np.concatenate(rec_rev),
     })
 
-    # Detekce jednotlivých reálných pojezdů v buňce:
-    # nový pojezd = jiná buňka NEBO časový rozestup > min_pass_gap_s NEBO změna směru jízdy (vpřed <-> vzad)
+    # Detekce jednotlivých reálných pojezdů v buňce (nová buňka | odstup > min_pass_gap_s | změna směru vpřed/vzad)
     df_raster = df_raster.sort_values(['grid_x_m', 'grid_y_m', 'time']).reset_index(drop=True)
-
     same_cell = (
         (df_raster['grid_x_m'] == df_raster['grid_x_m'].shift()) &
         (df_raster['grid_y_m'] == df_raster['grid_y_m'].shift())
     )
     dt_sec = df_raster['time'].diff().dt.total_seconds().fillna(0.0)
     dir_changed = (df_raster['is_reverse'] != df_raster['is_reverse'].shift()).fillna(False)
-    new_pass = (~same_cell) | (dt_sec > min_pass_gap_s) | dir_changed
-    df_raster['pass_seq'] = new_pass.cumsum()
+    df_raster['pass_seq'] = ((~same_cell) | (dt_sec > min_pass_gap_s) | dir_changed).cumsum()
 
     df_passes = df_raster.groupby('pass_seq', as_index=False).agg(
         grid_x_m=('grid_x_m', 'first'),
@@ -419,14 +356,13 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0)
         is_reverse=('is_reverse', 'first')
     )
 
-    # Pořadové číslo každého reálného vibračního pojezdu (vpřed i vzad) v buňce
     df_passes['pass_idx'] = df_passes.groupby(['grid_x_m', 'grid_y_m']).cumcount() + 1
     cell_totals = df_passes.groupby(['grid_x_m', 'grid_y_m'], as_index=False).agg(
         pass_count_total=('pass_idx', 'max'),
         rev_pass_count=('is_reverse', 'sum')
     )
 
-    # Hodnoty tuhosti Kb bereme výhradně z pojezdů VPŘED (kde senzor měří správně)
+    # Měřicí vrstva tuhosti: výhradně vibrační pojezdy VPŘED s platným Kb
     df_fwd_passes = df_passes[(~df_passes['is_reverse']) & (df_passes['kb'].notna())].copy()
     if df_fwd_passes.empty:
         return pd.DataFrame()
@@ -445,9 +381,7 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0)
     df_final = df_final.merge(cell_totals, on=['grid_x_m', 'grid_y_m'], how='left')
     df_final = df_final.merge(fwd_counts, on=['grid_x_m', 'grid_y_m'], how='left')
 
-    # Skutečný počet pojezdů (vpřed+vzad) mezi předposledním a posledním měřením vpřed
     df_final['delta_passes'] = df_final['last_fwd_pass_idx'] - df_final['prev_fwd_pass_idx']
-    # Počet vibračních pojezdů vzad, které ještě proběhly PO posledním měření vpřed
     df_final['trailing_rev_passes'] = df_final['pass_count_total'] - df_final['last_fwd_pass_idx']
 
     df_final['cell_lon'] = (df_final['grid_x_m'] + grid_size / 2) / lon_f
@@ -505,7 +439,7 @@ with st.sidebar:
         col_time = st.selectbox("Čas", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['time', 'cas'])))
         col_lat = st.selectbox("Latitude", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['lat'])))
         col_lon = st.selectbox("Longitude", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['lon'])))
-        col_stiff = st.selectbox("Hodnota CCC / MV (Kb)", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['stiff', 'kb', 'cmv', 'mv'])))
+        col_stiff = st.selectbox("Tuhost (Kb)", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['stiff', 'kb', 'cmv'])))
         default_dir = najdi_vychozi_sloupec(df_raw.columns, ['dir', 'smer', 'state'])
         col_dir = st.selectbox("Směr (Driving State)", [None] + list(df_raw.columns), index=list(df_raw.columns).index(default_dir) + 1 if default_dir else 0)
         col_vib = st.selectbox("Vibrace", df_raw.columns, index=df_raw.columns.get_loc(najdi_vychozi_sloupec(df_raw.columns, ['amp', 'freq', 'vib'])))
@@ -518,29 +452,47 @@ with st.sidebar:
         grid_size = st.slider("Přesnost Mřížky (m)", 0.2, 1.0, 0.5, 0.1)
         min_speed_kmh = st.number_input("Filtr stání (km/h)", value=0.5, step=0.1)
         min_pass_gap_s = st.number_input(
-            "Min. odstup mezi pojezdy téhož směru (s)", value=15.0, min_value=2.0, step=5.0,
-            help="Nový pojezd se započítá při změně směru (vpřed/vzad) nebo při návratu do buňky po tomto časovém rozestupu."
+            "Min. odstup pojezdů téhož směru (s)", value=15.0, min_value=2.0, step=5.0,
+            help="Nový pojezd v buňce vzniká při změně směru (vpřed/vzad) nebo po návratu za tento časový odstup."
         )
 
-        st.header("📍 4. Kalibrace a Požadavky (RVS)")
+        st.header("📍 4. Kalibrace a Požadavky")
         cal_mode = st.radio(
             "Režim modelu",
             ["Nová kalibrace (CSV zkoušek)", "Načíst hotovou kalibraci (JSON)"]
         )
 
         typ_zkousky = st.selectbox(
-            "Typ průkazní zkoušky (Ei)",
-            ["Statická zatěžovací zkouška – Edef2 (min. 9 měření)", "Rázová zatěžovací zkouška – Evd (min. 36 měření)"]
+            "Referenční norma počtu zkoušek (RVS)",
+            ["Statická SZZ – Edef2 (dop. min. 9)", "Rázová RZZ – Evd (dop. min. 36)"]
         )
-        je_staticka = typ_zkousky.startswith("Statická")
-        min_pocet_zkousek = 9 if je_staticka else 36
-        oznaceni_ei = "Edef2" if je_staticka else "Evd"
+        min_pocet_zkousek = 9 if typ_zkousky.startswith("Statická") else 36
 
-        target_min_e = st.number_input(f"Požadovaný minimální modul {oznaceni_ei} (Ei) [MPa]", value=45.0, step=5.0)
-        polomer_okoli = st.number_input("Poloměr pro průměr MV (m)", value=0.5, step=0.1)
+        target_min_e = st.number_input("Cílový požadavek Edef2 (MPa)", value=45.0, step=5.0)
+        conf_pct = st.slider(
+            "Spolehlivost predikce – jednostranná (%)", 80, 95, 90, 1,
+            help="Určuje šířku modrého pásma nejistoty přes Studentovo t-rozdělení. 90 % znamená 90% jistotu, že zelená plocha je nad požadavkem."
+        )
+        conf_level = conf_pct / 100.0
+        polomer_okoli = st.number_input("Poloměr pro průměr Kb (m)", value=0.5, step=0.1)
+
+        st.markdown("**Orientační vrstva homogenity (z RVS):**")
+        zobrazit_fialovou = st.checkbox(
+            "Zvýraznit vysokou tuhost (fialová)", value=True,
+            help="Informativní podmnožina zelené zóny – neovlivňuje vyhovující výsledek, upozorňuje na kontrast tuhosti, tvrdé podloží nebo riziko double-jumpu."
+        )
+        fialova_rezim = "Násobek nominálního Kb (inspirováno RVS)"
+        fialova_nasobek = 1.5
+        if zobrazit_fialovou:
+            fialova_rezim = st.selectbox(
+                "Práh vysoké tuhosti",
+                ["Násobek nominálního Kb (inspirováno RVS)", "Nad rozsahem kalibrace (> Kb_max)"]
+            )
+            if fialova_rezim.startswith("Násobek"):
+                fialova_nasobek = st.number_input("Násobek nominálního Kb", value=1.5, min_value=1.1, max_value=3.0, step=0.1)
 
         if cal_mode == "Nová kalibrace (CSV zkoušek)":
-            uploaded_zkousky = st.file_uploader(f"Nahrát CSV se zkouškami {oznaceni_ei}", type=['csv'])
+            uploaded_zkousky = st.file_uploader("Nahrát CSV se zkouškami Edef2", type=['csv'])
             if uploaded_zkousky is not None:
                 try:
                     df_zk, err = nacti_zkousky_csv(uploaded_zkousky)
@@ -548,7 +500,7 @@ with st.sidebar:
                         st.error(err)
                     else:
                         df_zkousky = df_zk
-                        st.success(f"Načteno {len(df_zkousky)} zkoušek {oznaceni_ei}.")
+                        st.success(f"Načteno {len(df_zkousky)} zkoušek Edef2.")
                 except Exception as e:
                     st.error(f"Chyba: {e}")
         else:
@@ -556,16 +508,19 @@ with st.sidebar:
             if uploaded_model is not None:
                 try:
                     loaded_model = json.loads(uploaded_model.getvalue().decode("utf-8"))
-                    req_keys = {"a", "b", "r", "r2", "p_value", "n", "se", "ei_min", "ei_max", "mv_min", "mv_max"}
-                    if loaded_model.get("metodika") != "RVS_2005" or not req_keys.issubset(loaded_model.keys()):
-                        st.error("JSON neodpovídá rakouské metodice RVS (regrese MV = a·Ei + b). Vytvořte prosím novou kalibraci.")
+                    req_keys = {"a", "b", "r2", "p_value", "n", "se", "x_mean", "sxx", "kb_min", "kb_max"}
+                    if loaded_model.get("metodika") == "RVS_2005":
+                        st.error("Tento JSON patří čistě rakouské verzi (regrese MV = f(Ei)). Nahrajte JSON z prediktoru Edef2 = f(Kb).")
+                        loaded_model = None
+                    elif not req_keys.issubset(loaded_model.keys()):
+                        st.error("JSON neobsahuje všechny požadované statistické parametry kalibrace.")
                         loaded_model = None
                     else:
-                        st.success(f"Načtena kalibrace RVS: {loaded_model.get('nazev', 'Bez názvu')} (R² = {loaded_model['r2']:.3f})")
+                        st.success(f"Načtena kalibrace: {loaded_model.get('nazev', 'Bez názvu')} (R² = {loaded_model['r2']:.3f})")
                 except Exception as e:
                     st.error(f"Chyba při čtení JSON: {e}")
 
-            uploaded_ov_zk = st.file_uploader("Ověřovací zkoušky (nepovinné CSV)", type=['csv'])
+            uploaded_ov_zk = st.file_uploader("Ověřovací zkoušky TDS (nepovinné CSV)", type=['csv'])
             if uploaded_ov_zk is not None:
                 try:
                     df_zk, err = nacti_zkousky_csv(uploaded_ov_zk)
@@ -591,14 +546,9 @@ if uploaded_file is not None:
             bins = 15
 
             delka_useku_m, sirka_useku_m = odhadni_rozmery_useku(df_final, grid_size, avg_lat)
-            mv_q33, mv_q67 = np.nanpercentile(df_final['kb'], [33.3, 66.7])
+            kb_q33, kb_q67 = np.nanpercentile(df_final['kb'], [33.3, 66.7])
 
-            tab1, tab2, tab3, tab4 = st.tabs([
-                "🗺️ 1. Mapa Válce (MV)",
-                "📈 2. Korelace & Model (RVS)",
-                f"🚧 3. Heatmapa ({oznaceni_ei})",
-                "🚦 4. Vyhodnocení (RVS)"
-            ])
+            tab1, tab2, tab3, tab4 = st.tabs(["🗺️ 1. Mapa Válce (Kb)", "📈 2. Korelace & Model", "🚧 3. Heatmapa (Edef2)", "🚦 4. Vyhodnocení"])
 
             # Párování bodových zkoušek k mřížce
             korelace_data = []
@@ -612,38 +562,38 @@ if uploaded_file is not None:
                     if polomer_okoli > 0:
                         in_radius = vzdal <= polomer_okoli
                         if in_radius.any():
-                            val_mv = float(df_final.loc[vzdal[in_radius].index, 'kb'].mean())
+                            val_kb = float(df_final.loc[vzdal[in_radius].index, 'kb'].mean())
                             korelace_data.append({
                                 'ID': row['ID'], 'Lat': row['Lat'], 'Lon': row['Lon'],
-                                'Ei': row['Ei'], 'MV': val_mv,
-                                'Zóna MV': klasifikuj_zonu_mv(val_mv, mv_q33, mv_q67),
+                                'Edef2': row['Edef2'], 'Kb': val_kb,
+                                'Zóna Kb': klasifikuj_zonu_kb(val_kb, kb_q33, kb_q67),
                                 'Aktivní': row['Aktivní']
                             })
                     else:
                         idx_min = vzdal.idxmin()
                         if vzdal[idx_min] < 5.0:
-                            val_mv = float(df_final.loc[idx_min, 'kb'])
+                            val_kb = float(df_final.loc[idx_min, 'kb'])
                             korelace_data.append({
                                 'ID': row['ID'], 'Lat': row['Lat'], 'Lon': row['Lon'],
-                                'Ei': row['Ei'], 'MV': val_mv,
-                                'Zóna MV': klasifikuj_zonu_mv(val_mv, mv_q33, mv_q67),
+                                'Edef2': row['Edef2'], 'Kb': val_kb,
+                                'Zóna Kb': klasifikuj_zonu_kb(val_kb, kb_q33, kb_q67),
                                 'Aktivní': row['Aktivní']
                             })
 
             df_kor = pd.DataFrame(korelace_data)
 
-            # --- TAB 1: SUROVÁ MAPA MV (KB) ---
+            # --- TAB 1: SUROVÁ MAPA KB ---
             with tab1:
-                st.subheader("Finální povrchová tuhost MV (Poslední vibrační pojezdy vpřed)")
+                st.subheader("Finální povrchová tuhost (Poslední vibrační pojezdy vpřed)")
 
                 i1, i2, i3, i4 = st.columns(4)
-                i1.metric("Odhadovaná délka úseku", f"{delka_useku_m:.1f} m", "Min. 100 m (dop. 200–500 m)", delta_color="off")
+                i1.metric("Odhadovaná délka úseku", f"{delka_useku_m:.1f} m", "Dop. kalibrační délka ≥ 100 m", delta_color="off")
                 i2.metric("Odhadovaná šířka úseku", f"{sirka_useku_m:.1f} m")
-                i3.metric("Střední hodnota MV (vpřed)", f"{df_final['kb'].mean():.1f}")
+                i3.metric("Střední hodnota Kb (vpřed)", f"{df_final['kb'].mean():.1f} MN/m")
                 i4.metric(
                     "Ø Počet pojezdů (celkem)",
                     f"{df_final['pass_count_total'].mean():.1f}×",
-                    f"z toho vpřed: {df_final['pass_count_fwd'].mean():.1f}× | max {int(df_final['pass_count_total'].max())}×",
+                    f"vpřed: {df_final['pass_count_fwd'].mean():.1f}× | max {int(df_final['pass_count_total'].max())}×",
                     delta_color="off"
                 )
 
@@ -654,129 +604,121 @@ if uploaded_file is not None:
                 for b in range(bins):
                     df_bin = df_final[df_final['color_bin_kb'] == b]
                     val_center = zmin + (b + 0.5) * ((zmax - zmin) / bins)
-                    trace = generuj_mrizku_trace(df_bin, grid_size, avg_lat, val_center, 'Turbo', zmin, zmax, f"MV ~{val_center:.0f}")
+                    trace = generuj_mrizku_trace(df_bin, grid_size, avg_lat, val_center, 'Turbo', zmin, zmax, f"Kb ~{val_center:.0f}")
                     if trace:
                         fig1.add_trace(trace)
 
-                fig1.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Turbo', cmin=zmin, cmax=zmax, showscale=True, colorbar=dict(title="MV (Kb)")), showlegend=False, hoverinfo='none'))
+                fig1.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Turbo', cmin=zmin, cmax=zmax, showscale=True, colorbar=dict(title="Kb [MN/m]")), showlegend=False, hoverinfo='none'))
 
                 if not df_kor.empty:
                     fig1.add_trace(go.Scattergl(
                         x=df_kor['Lon'], y=df_kor['Lat'], mode='markers+text',
                         marker=dict(symbol='cross', size=12, color='white', line=dict(color='black', width=1)),
                         text=df_kor['ID'], textposition="top right", textfont=dict(color="black", size=12, weight="bold"),
-                        hovertext=df_kor['Ei'].astype(str) + f" MPa ({df_kor['Zóna MV']})", name="Zkoušky"
+                        hovertext=df_kor['Edef2'].astype(str) + " MPa (" + df_kor['Zóna Kb'] + ")", name="Zkoušky"
                     ))
 
                 fig1.update_layout(yaxis=map_layout, height=700, margin=dict(l=0, r=0, t=0, b=0))
                 fig1.update_xaxes(autorange="reversed")
                 st.plotly_chart(fig1, use_container_width=True)
 
-            # --- TAB 2: REGRESE A KALIBRAČNÍ MODEL DLE RVS ---
+            # --- TAB 2: REGRESE A KALIBRAČNÍ MODEL ---
             active_model = None
-            cilove_hodnoty = None
-
             with tab2:
                 if cal_mode == "Nová kalibrace (CSV zkoušek)":
                     if df_kor.empty:
-                        st.info("Nahrajte CSV se zkouškami v bočním panelu pro výpočet kalibrace dle RVS.")
+                        st.info("Nahrajte CSV se zkouškami v bočním panelu pro výpočet kalibrace.")
                     else:
-                        st.subheader("Kalibrační úsek a lineární regrese dle RVS 2005 (Graf 3)")
-                        st.markdown("**Správa zkoušek (vypněte anomálie; zóny MV vychází z tercilů plochy):**")
-                        edited_kor = st.data_editor(
-                            df_kor,
-                            hide_index=True,
-                            use_container_width=True,
-                            disabled=['Zóna MV']
-                        )
-                        active_data = edited_kor[edited_kor['Aktivní'] == True].dropna(subset=['MV', 'Ei'])
+                        st.subheader("Kalibrační model: Válec (Kb) → Predikce Edef2")
+                        st.markdown("**Správa zkoušek (vypněte anomálie; zóny Kb vycházejí z tercilů měřené plochy):**")
+                        edited_kor = st.data_editor(df_kor, hide_index=True, use_container_width=True, disabled=['Zóna Kb'])
+                        active_data = edited_kor[edited_kor['Aktivní'] == True].dropna(subset=['Kb', 'Edef2'])
 
-                        model, err_msg = spocitej_model_rvs(active_data['Ei'].values, active_data['MV'].values)
+                        model, err_msg = spocitej_model_z_dat(active_data['Kb'].values, active_data['Edef2'].values)
                         if err_msg:
                             st.warning(err_msg)
                         else:
                             active_model = model
-                            cilove_hodnoty, cil_err = vypocti_cilove_hodnoty_rvs(target_min_e, active_model)
+                            kb_nom_t2, kb_safe_t2 = najdi_cilove_kb(target_min_e, active_model, conf_level)
 
-                            zony_pocty = active_data['Zóna MV'].value_counts()
+                            # Kontrola náležitostí kalibračního úseku (prvky z RVS)
+                            zony_pocty = active_data['Zóna Kb'].value_counts()
                             n_low = int(zony_pocty.get("Nízké (○)", 0))
                             n_med = int(zony_pocty.get("Střední (◇)", 0))
                             n_high = int(zony_pocty.get("Vysoké (△)", 0))
 
                             k1, k2, k3, k4 = st.columns(4)
                             k1.metric(
-                                "Platnost korelace (R² ≥ 0,50)",
-                                f"R² = {active_model['r2']:.3f}",
-                                f"r = {active_model['r']:.3f} ({'OK' if active_model['r2'] >= 0.5 and active_model['a'] > 0 else 'NEVYHOVUJE'})",
-                                delta_color="normal" if (active_model['r2'] >= 0.5 and active_model['a'] > 0) else "inverse"
-                            )
-                            k2.metric(
-                                f"Počet zkoušek (min. {min_pocet_zkousek})",
+                                f"Počet zkoušek (dop. ≥ {min_pocet_zkousek})",
                                 f"{active_model['n']} ks",
                                 "Splněno" if active_model['n'] >= min_pocet_zkousek else f"Chybí {min_pocet_zkousek - active_model['n']} ks",
                                 delta_color="normal" if active_model['n'] >= min_pocet_zkousek else "inverse"
                             )
+                            k2.metric(
+                                "Pokrytí zón Kb (○ / ◇ / △)",
+                                f"{n_low} / {n_med} / {n_high}",
+                                "Všechny 3 zóny pokryty" if (n_low > 0 and n_med > 0 and n_high > 0) else "Chybí některá zóna",
+                                delta_color="normal" if (n_low > 0 and n_med > 0 and n_high > 0) else "inverse"
+                            )
                             k3.metric(
-                                "Délka úseku (min. 100 m)",
+                                "Délka úseku (dop. ≥ 100 m)",
                                 f"{delka_useku_m:.1f} m",
-                                "Doporučeno 200–500 m" if delka_useku_m >= 100.0 else "Pod minimem 100 m",
+                                "OK" if delka_useku_m >= 100.0 else "Kratší než 100 m",
                                 delta_color="normal" if delka_useku_m >= 100.0 else "inverse"
                             )
                             k4.metric(
-                                "Pokrytí zón MV (○ / ◇ / △)",
-                                f"{n_low} / {n_med} / {n_high}",
-                                "Všechny 3 zóny pokryty" if (n_low > 0 and n_med > 0 and n_high > 0) else "Chybí některá zóna MV",
-                                delta_color="normal" if (n_low > 0 and n_med > 0 and n_high > 0) else "inverse"
+                                "Cílové Kb do kabiny",
+                                f"≥ {kb_safe_t2:.1f}" if kb_safe_t2 is not None else "—",
+                                f"Nominální střed: {kb_nom_t2:.1f} MN/m" if kb_nom_t2 is not None else "",
+                                delta_color="off"
                             )
 
+                            # Hodnocení kvality dle třístupňové metodiky
                             if active_model["a"] <= 0:
-                                st.error(f"Záporný nebo nulový sklon regrese (a = {active_model['a']:.3f}) – kalibraci nelze použít.")
-                            elif active_model["r2"] >= 0.50:
-                                st.success(
-                                    f"**Kalibrace je platná dle RVS (R² = {active_model['r2']:.3f} ≥ 0,50, r = {active_model['r']:.3f}):** "
-                                    f"`MV = {active_model['a']:.4f} · {oznaceni_ei} + {active_model['b']:.2f}` (p = {active_model['p_value']:.4f}, s_e = ±{active_model['se']:.2f})."
-                                )
+                                st.error(f"Záporný nebo nulový sklon regrese (a = {active_model['a']:.3f}) – nelze použít pro hodnocení únosnosti!")
+                            elif active_model["r2"] >= 0.70 and active_model["p_value"] < 0.05:
+                                st.success("**Stupeň 2 – Vysoká spolehlivost (R² ≥ 0,70):** Vhodné pro řízení cílovou hodnotou Kb, cílenou kontrolu a vyšší redukci bodových zkoušek.")
+                            elif active_model["r2"] >= 0.50 and active_model["p_value"] < 0.05:
+                                st.info("**Stupeň 1 – Základní kalibrace (0,50 ≤ R² < 0,70):** Vhodné pro plošnou kontrolu homogenity a cílené ověřování v modrém pásmu.")
                             else:
-                                st.error(
-                                    f"**Kalibrace NEVYHOVUJE dle RVS (R² = {active_model['r2']:.3f} < 0,50, r = {active_model['r']:.3f}):** "
-                                    f"Korelace je příliš slabá pro stanovení cílových hodnot MV."
-                                )
+                                st.warning("**Kalibrace nevyhovuje (R² < 0,50 nebo p ≥ 0,05):** Doporučeno použít CCC pouze pro evidenci počtu pojezdů.")
 
-                            if active_model["n"] < min_pocet_zkousek:
-                                st.warning(
-                                    f"Počet aktivních zkoušek ({active_model['n']}) je nižší než požadavek rakouské metodiky "
-                                    f"({min_pocet_zkousek} měření pro zvolený typ zkoušky). Výsledky jsou pouze orientační."
-                                )
-                            if delka_useku_m < 100.0:
-                                st.warning(f"Odhadovaná délka úseku ({delka_useku_m:.1f} m) nedosahuje normového minima 100 m (prakticky doporučeno 200–500 m).")
+                            st.markdown(
+                                f"**Rovnice:** `Edef2 = {active_model['a']:.3f} * Kb + {active_model['b']:.2f}` &nbsp;|&nbsp; "
+                                f"**R²:** `{active_model['r2']:.3f}` *(r = {active_model['r']:.3f})* &nbsp;|&nbsp; "
+                                f"**p-hodnota:** `{active_model['p_value']:.4f}` &nbsp;|&nbsp; "
+                                f"**Chyba regrese (s_e, df={active_model['n']-2}):** `±{active_model['se']:.2f} MPa` "
+                                f"*(RMSE: ±{active_model['rmse']:.2f} MPa)*"
+                            )
 
-                            if cil_err:
-                                st.error(cil_err)
-                            else:
-                                t1, t2, t3, t4 = st.columns(4)
-                                t1.metric("0,8 · MIN (100 % plochy ≥)", f"{cilove_hodnoty['mv_08min']:.1f}")
-                                t2.metric(f"MIN (pro 0,95·Ei = {cilove_hodnoty['ei_095']:.1f} MPa)", f"{cilove_hodnoty['mv_min']:.1f}")
-                                t3.metric(f"ME (pro 1,05·Ei = {cilove_hodnoty['ei_105']:.1f} MPa)", f"{cilove_hodnoty['mv_me']:.1f}")
-                                t4.metric("MAX = 1,5 · MIN (podmíněně ≤)", f"{cilove_hodnoty['mv_max']:.1f}")
-
-                            x_min_g = min(float(active_data['Ei'].min()), target_min_e * 0.90) * 0.92
-                            x_max_g = max(float(active_data['Ei'].max()), target_min_e * 1.10) * 1.08
-                            x_line = np.linspace(max(0.0, x_min_g), x_max_g, 120)
-                            y_line = active_model['a'] * x_line + active_model['b']
+                            # Graf s křivkou intervalu predikce a rozlišením 3 zón Kb
+                            x_vals = active_data['Kb'].values
+                            x_hi_plot = x_vals.max() * 1.15
+                            if kb_safe_t2 is not None and kb_safe_t2 <= x_vals.max() * 1.5:
+                                x_hi_plot = max(x_hi_plot, kb_safe_t2 * 1.08)
+                            x_curve = np.linspace(max(0.0, x_vals.min() * 0.85), x_hi_plot, 120)
+                            y_c, y_low_c, y_up_c, _, t_crit = predikuj_s_intervalem(x_curve, active_model, conf_level)
 
                             fig2 = go.Figure()
-                            fig2.add_trace(go.Scatter(x=x_line, y=y_line, mode='lines', name='Regresní přímka MV = f(Ei)', line=dict(color='#111827', width=2.5)))
+                            fig2.add_trace(go.Scatter(
+                                x=np.concatenate([x_curve, x_curve[::-1]]),
+                                y=np.concatenate([y_up_c, y_low_c[::-1]]),
+                                fill='toself', fillcolor='rgba(59, 130, 246, 0.18)',
+                                line=dict(color='rgba(59, 130, 246, 0.4)', dash='dot'),
+                                name=f'Pásmo predikce (jednostr. {conf_pct} %, t={t_crit:.2f})'
+                            ))
+                            fig2.add_trace(go.Scatter(x=x_curve, y=y_c, mode='lines', name='Regresní přímka', line=dict(color='#16a34a', width=2.5)))
 
                             symbol_map = {
                                 "Nízké (○)": ("circle", "#ef4444"),
                                 "Střední (◇)": ("diamond", "#f59e0b"),
-                                "Vysoké (△)": ("triangle-up", "#22c55e")
+                                "Vysoké (△)": ("triangle-up", "#2563eb")
                             }
                             for zona, (sym, clr) in symbol_map.items():
-                                sub = active_data[active_data['Zóna MV'] == zona]
+                                sub = active_data[active_data['Zóna Kb'] == zona]
                                 if not sub.empty:
                                     fig2.add_trace(go.Scatter(
-                                        x=sub['Ei'], y=sub['MV'], mode='markers+text',
+                                        x=sub['Kb'], y=sub['Edef2'], mode='markers+text',
                                         name=f'Zkoušky – {zona}', text=sub['ID'], textposition="top center",
                                         marker=dict(size=12, color=clr, symbol=sym, line=dict(color='black', width=1))
                                     ))
@@ -784,40 +726,33 @@ if uploaded_file is not None:
                             inactive_data = edited_kor[edited_kor['Aktivní'] == False]
                             if not inactive_data.empty:
                                 fig2.add_trace(go.Scatter(
-                                    x=inactive_data['Ei'], y=inactive_data['MV'], mode='markers',
+                                    x=inactive_data['Kb'], y=inactive_data['Edef2'], mode='markers',
                                     name='Vyřazené', text=inactive_data['ID'],
                                     marker=dict(size=10, color='gray', symbol='x')
                                 ))
 
-                            if cilove_hodnoty is not None:
-                                fig2.add_vline(x=cilove_hodnoty['ei_095'], line_dash="dash", line_color="#f97316", annotation_text=f"0,95·Ei ({cilove_hodnoty['ei_095']:.1f})")
-                                fig2.add_vline(x=target_min_e, line_dash="dot", line_color="#6b7280", annotation_text=f"Ei ({target_min_e:.1f})", annotation_position="bottom right")
-                                fig2.add_vline(x=cilove_hodnoty['ei_105'], line_dash="dash", line_color="#16a34a", annotation_text=f"1,05·Ei ({cilove_hodnoty['ei_105']:.1f})")
+                            fig2.add_hline(y=target_min_e, line_dash="dash", line_color="red", annotation_text=f"Požadavek {target_min_e:.0f} MPa")
+                            if kb_nom_t2 is not None and kb_nom_t2 > 0:
+                                fig2.add_vline(x=kb_nom_t2, line_dash="dot", line_color="#6b7280", annotation_text=f"Kb_nom ({kb_nom_t2:.1f})", annotation_position="bottom right")
+                            if kb_safe_t2 is not None:
+                                fig2.add_vline(x=kb_safe_t2, line_dash="dash", line_color="#16a34a", annotation_text=f"Kb_cíl ({kb_safe_t2:.1f})")
 
-                                fig2.add_hline(y=cilove_hodnoty['mv_08min'], line_dash="dot", line_color="#dc2626", annotation_text=f"0,8·MIN = {cilove_hodnoty['mv_08min']:.1f}")
-                                fig2.add_hline(y=cilove_hodnoty['mv_min'], line_dash="dash", line_color="#f97316", annotation_text=f"MIN = {cilove_hodnoty['mv_min']:.1f}")
-                                fig2.add_hline(y=cilove_hodnoty['mv_me'], line_dash="dash", line_color="#16a34a", annotation_text=f"ME = {cilove_hodnoty['mv_me']:.1f}")
-                                fig2.add_hline(y=cilove_hodnoty['mv_max'], line_dash="dot", line_color="#7c3aed", annotation_text=f"MAX = 1,5·MIN = {cilove_hodnoty['mv_max']:.1f}")
-
-                            fig2.update_layout(
-                                xaxis_title=f"Průkazní modul {oznaceni_ei} (Ei) [MPa]",
-                                yaxis_title="Hodnota CCC válce MV (Kb)",
-                                height=560
-                            )
+                            fig2.update_layout(xaxis_title="Hodnota Válce Kb_x [MN/m]", yaxis_title="Naměřené Edef2 [MPa]", height=540)
                             st.plotly_chart(fig2, use_container_width=True)
 
-                            with st.expander("💾 Exportovat kalibraci RVS pro přenos na kontrolovaný úsek (.json)"):
+                            # Export hotové kalibrace do JSON (plně zpětně kompatibilní klíče)
+                            with st.expander("💾 Exportovat kalibraci pro přenos na reálný úsek (.json)"):
                                 col_e1, col_e2 = st.columns(2)
-                                cal_name = col_e1.text_input("Název kalibrace / úseku", value="RVS_kalibrace")
-                                cal_note = col_e2.text_input("Poznámka (materiál, skladba, stroj, režim vibrace)", value="Konstantní provozní parametry válce dle RVS 2005")
+                                cal_name = col_e1.text_input("Název kalibrace / úseku", value="SD_0_32_kalibrace")
+                                cal_note = col_e2.text_input("Poznámka (materiál, skladba, stroj, vlhkost)", value="ŠD 0/32 (25 cm na 50 cm AZ), Ammann ARS 150 HX, a=0.96 mm, f=35 Hz")
 
                                 export_payload = {
                                     **active_model,
                                     "nazev": cal_name,
                                     "poznamka": cal_note,
-                                    "typ_zkousky": typ_zkousky,
                                     "vytvoreno": datetime.now().strftime("%Y-%m-%d %H:%M"),
                                     "delka_kalibracniho_useku_m": round(delka_useku_m, 1),
+                                    "pokryti_zon_kb": {"nizke": n_low, "stredni": n_med, "vysoke": n_high},
                                     "stroj_parametry": {
                                         "offset_fwd": offset_fwd,
                                         "offset_right": offset_right,
@@ -828,22 +763,23 @@ if uploaded_file is not None:
                                     }
                                 }
                                 st.download_button(
-                                    label="⬇️ Stáhnout kalibrační model RVS (.json)",
+                                    label="⬇️ Stáhnout kalibrační model (.json)",
                                     data=json.dumps(export_payload, indent=2, ensure_ascii=False),
                                     file_name=f"{cal_name}.json",
                                     mime="application/json"
                                 )
                 else:
                     if loaded_model is None:
-                        st.info("Nahrajte uložený kalibrační soubor `.json` (RVS) v bočním panelu.")
+                        st.info("Nahrajte uložený kalibrační soubor `.json` v bočním panelu.")
                     else:
                         active_model = loaded_model
-                        cilove_hodnoty, cil_err = vypocti_cilove_hodnoty_rvs(target_min_e, active_model)
+                        kb_nom_t2, kb_safe_t2 = najdi_cilove_kb(target_min_e, active_model, conf_level)
 
-                        st.subheader(f"Načtený kalibrační model RVS: {active_model.get('nazev', 'Bez názvu')}")
+                        st.subheader(f"Načtený kalibrační model: {active_model.get('nazev', 'Bez názvu')}")
                         if active_model.get("poznamka"):
-                            st.caption(f"Poznámka: {active_model['poznamka']} | Typ: {active_model.get('typ_zkousky', '—')} | Vytvořeno: {active_model.get('vytvoreno', '—')}")
+                            st.caption(f"Poznámka: {active_model['poznamka']} | Vytvořeno: {active_model.get('vytvoreno', '—')}")
 
+                        # Kontrola shody nastavení stroje oproti kalibraci
                         sp = active_model.get("stroj_parametry", {})
                         diffs = []
                         if sp:
@@ -856,218 +792,183 @@ if uploaded_file is not None:
                         if diffs:
                             st.warning("Nastavení stroje se liší od uložené kalibrace: " + ", ".join(diffs) + ".")
 
-                        if active_model["r2"] < 0.50:
-                            st.error(f"Načtená kalibrace má R² = {active_model['r2']:.3f} < 0,50 (nesplňuje podmínku platnosti RVS).")
-
                         c1, c2, c3, c4 = st.columns(4)
-                        c1.metric("Rovnice MV = f(Ei)", f"{active_model['a']:.3f}·Ei + {active_model['b']:.1f}")
-                        c2.metric("R² / r", f"{active_model['r2']:.3f} / {active_model['r']:.3f}")
-                        c3.metric("Chyba regrese s_e", f"±{active_model['se']:.2f} (n={active_model['n']})")
-                        c4.metric("Kalibrovaný rozsah MV", f"{active_model['mv_min']:.1f} – {active_model['mv_max']:.1f}")
+                        c1.metric("Rovnice", f"{active_model['a']:.2f}·Kb + {active_model['b']:.1f}")
+                        c2.metric("R² (p-hodnota)", f"{active_model['r2']:.3f} (p={active_model['p_value']:.4f})")
+                        c3.metric("Chyba regrese s_e", f"±{active_model['se']:.2f} MPa (n={active_model['n']})")
+                        c4.metric("Kalibrovaný rozsah Kb", f"{active_model['kb_min']:.1f} – {active_model['kb_max']:.1f}")
 
-                        if cil_err:
-                            st.error(cil_err)
-                        else:
-                            t1, t2, t3, t4 = st.columns(4)
-                            t1.metric("0,8 · MIN", f"{cilove_hodnoty['mv_08min']:.1f}")
-                            t2.metric("MIN (0,95·Ei)", f"{cilove_hodnoty['mv_min']:.1f}")
-                            t3.metric("ME (1,05·Ei)", f"{cilove_hodnoty['mv_me']:.1f}")
-                            t4.metric("MAX (1,5·MIN)", f"{cilove_hodnoty['mv_max']:.1f}")
+                        x_lo = min(active_model["kb_min"], float(df_final['kb'].quantile(0.05))) * 0.9
+                        x_hi = max(active_model["kb_max"], float(df_final['kb'].quantile(0.95))) * 1.1
+                        x_curve = np.linspace(max(0.0, x_lo), x_hi, 120)
+                        y_c, y_low_c, y_up_c, _, t_crit = predikuj_s_intervalem(x_curve, active_model, conf_level)
 
-                            x_lo = min(active_model["ei_min"], target_min_e * 0.85) * 0.9
-                            x_hi = max(active_model["ei_max"], target_min_e * 1.15) * 1.1
-                            x_line = np.linspace(max(0.0, x_lo), x_hi, 120)
-                            y_line = active_model['a'] * x_line + active_model['b']
+                        fig2 = go.Figure()
+                        fig2.add_trace(go.Scatter(
+                            x=np.concatenate([x_curve, x_curve[::-1]]),
+                            y=np.concatenate([y_up_c, y_low_c[::-1]]),
+                            fill='toself', fillcolor='rgba(59, 130, 246, 0.18)',
+                            line=dict(color='rgba(59, 130, 246, 0.4)', dash='dot'),
+                            name=f'Pásmo predikce (jednostr. {conf_pct} %, t={t_crit:.2f})'
+                        ))
+                        fig2.add_trace(go.Scatter(x=x_curve, y=y_c, mode='lines', name='Kalibrační přímka', line=dict(color='#16a34a', width=2.5)))
+                        if not df_kor.empty:
+                            fig2.add_trace(go.Scatter(
+                                x=df_kor['Kb'], y=df_kor['Edef2'], mode='markers+text',
+                                name='Ověřovací zkoušky TDS', text=df_kor['ID'], textposition="top center",
+                                marker=dict(size=11, color='orange', symbol='diamond', line=dict(color='black', width=1))
+                            ))
+                        fig2.add_hline(y=target_min_e, line_dash="dash", line_color="red", annotation_text=f"Požadavek {target_min_e:.0f} MPa")
+                        if kb_nom_t2 is not None and kb_nom_t2 > 0:
+                            fig2.add_vline(x=kb_nom_t2, line_dash="dot", line_color="#6b7280", annotation_text=f"Kb_nom ({kb_nom_t2:.1f})", annotation_position="bottom right")
+                        if kb_safe_t2 is not None:
+                            fig2.add_vline(x=kb_safe_t2, line_dash="dash", line_color="#16a34a", annotation_text=f"Kb_cíl ({kb_safe_t2:.1f})")
+                        fig2.update_layout(xaxis_title="Hodnota Válce Kb_x [MN/m]", yaxis_title="Predikované Edef2 [MPa]", height=500)
+                        st.plotly_chart(fig2, use_container_width=True)
 
-                            fig2 = go.Figure()
-                            fig2.add_trace(go.Scatter(x=x_line, y=y_line, mode='lines', name='Kalibrační přímka MV = f(Ei)', line=dict(color='#111827', width=2.5)))
-                            if not df_kor.empty:
-                                fig2.add_trace(go.Scatter(
-                                    x=df_kor['Ei'], y=df_kor['MV'], mode='markers+text',
-                                    name='Ověřovací zkoušky', text=df_kor['ID'], textposition="top center",
-                                    marker=dict(size=11, color='orange', symbol='diamond', line=dict(color='black', width=1))
-                                ))
-                            fig2.add_vline(x=cilove_hodnoty['ei_095'], line_dash="dash", line_color="#f97316", annotation_text="0,95·Ei")
-                            fig2.add_vline(x=cilove_hodnoty['ei_105'], line_dash="dash", line_color="#16a34a", annotation_text="1,05·Ei")
-                            fig2.add_hline(y=cilove_hodnoty['mv_08min'], line_dash="dot", line_color="#dc2626", annotation_text=f"0,8·MIN = {cilove_hodnoty['mv_08min']:.1f}")
-                            fig2.add_hline(y=cilove_hodnoty['mv_min'], line_dash="dash", line_color="#f97316", annotation_text=f"MIN = {cilove_hodnoty['mv_min']:.1f}")
-                            fig2.add_hline(y=cilove_hodnoty['mv_me'], line_dash="dash", line_color="#16a34a", annotation_text=f"ME = {cilove_hodnoty['mv_me']:.1f}")
-                            fig2.add_hline(y=cilove_hodnoty['mv_max'], line_dash="dot", line_color="#7c3aed", annotation_text=f"MAX = {cilove_hodnoty['mv_max']:.1f}")
-                            fig2.update_layout(xaxis_title=f"Modul {oznaceni_ei} (Ei) [MPa]", yaxis_title="Hodnota CCC válce MV (Kb)", height=500)
-                            st.plotly_chart(fig2, use_container_width=True)
-
-            # Výpočet ekvivalentního modulu Ei z inverze kalibrační přímky (pro Tab 3)
-            model_valid = (active_model is not None) and (cilove_hodnoty is not None) and (active_model["a"] > 0)
+            # Centrální výpočet predikce pro Tab 3 a Tab 4
+            model_valid = active_model is not None and active_model["a"] > 0
             if model_valid:
-                df_final['Ei_pred'] = (df_final['kb'] - active_model['b']) / active_model['a']
+                y_pred, y_low, y_up, y_margin, t_crit_val = predikuj_s_intervalem(df_final['kb'].values, active_model, conf_level)
+                df_final['Edef2_pred'] = y_pred
+                df_final['Edef2_low'] = y_low
+                df_final['Edef2_up'] = y_up
+                df_final['Edef2_margin'] = y_margin
 
-            # --- TAB 3: HEATMAPA MODULU Ei ---
+            # --- TAB 3: HEATMAPA EDEF2 ---
             with tab3:
                 if not model_valid:
                     st.info("Vytvořte nebo načtěte platný kalibrační model (s kladným sklonem) v Tabu 2.")
                 else:
-                    st.subheader(f"Predikovaná Inženýrská Mapa (Heatmapa {oznaceni_ei} z inverze přímky RVS)")
-                    if active_model["r2"] < 0.50:
-                        st.warning(f"Upozornění: Kalibrace má R² = {active_model['r2']:.3f} < 0,50 (nesplňuje podmínku platnosti RVS).")
-
+                    st.subheader("Predikovaná Inženýrská Mapa (Heatmapa Edef2)")
                     fig3 = go.Figure()
-                    emin = max(0.0, float(np.nanpercentile(df_final['Ei_pred'], 5)))
-                    emax = max(emin + 10.0, float(np.nanpercentile(df_final['Ei_pred'], 95)))
+                    emin = max(0.0, float(np.nanpercentile(df_final['Edef2_pred'], 5)))
+                    emax = max(emin + 10.0, float(np.nanpercentile(df_final['Edef2_pred'], 95)))
 
-                    df_final['color_bin_edef'] = np.clip(np.floor((df_final['Ei_pred'] - emin) / (emax - emin + 1e-9) * bins), 0, bins - 1)
+                    df_final['color_bin_edef'] = np.clip(np.floor((df_final['Edef2_pred'] - emin) / (emax - emin + 1e-9) * bins), 0, bins - 1)
                     for b in range(bins):
                         df_bin = df_final[df_final['color_bin_edef'] == b]
                         val_center = emin + (b + 0.5) * ((emax - emin) / bins)
-                        trace = generuj_mrizku_trace(df_bin, grid_size, avg_lat, val_center, 'Viridis', emin, emax, f"{oznaceni_ei} ~{val_center:.0f}")
+                        trace = generuj_mrizku_trace(df_bin, grid_size, avg_lat, val_center, 'Viridis', emin, emax, f"Edef2 ~{val_center:.0f}")
                         if trace:
                             fig3.add_trace(trace)
 
-                    fig3.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Viridis', cmin=emin, cmax=emax, showscale=True, colorbar=dict(title=f"{oznaceni_ei} [MPa]")), showlegend=False, hoverinfo='none'))
+                    fig3.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(colorscale='Viridis', cmin=emin, cmax=emax, showscale=True, colorbar=dict(title="Edef2 [MPa]")), showlegend=False, hoverinfo='none'))
 
                     if not df_kor.empty:
                         fig3.add_trace(go.Scattergl(
                             x=df_kor['Lon'], y=df_kor['Lat'], mode='markers+text',
                             marker=dict(symbol='cross', size=12, color='white', line=dict(color='black', width=1)),
                             text=df_kor['ID'], textposition="top right", textfont=dict(color="black", size=12, weight="bold"),
-                            hovertext=df_kor['Ei'].astype(str) + " MPa", name="Zkoušky"
+                            hovertext=df_kor['Edef2'].astype(str) + " MPa", name="Zkoušky"
                         ))
 
                     fig3.update_layout(yaxis=map_layout, height=700, margin=dict(l=0, r=0, t=0, b=0))
                     fig3.update_xaxes(autorange="reversed")
                     st.plotly_chart(fig3, use_container_width=True)
-                    st.caption(
-                        f"Přepočet z inverze kalibrační přímky Ei = (MV − {active_model['b']:.2f}) / {active_model['a']:.4f}. "
-                        f"Škála nastavena na 5.–95. percentil ({emin:.1f} – {emax:.1f} MPa)."
-                    )
+                    st.caption(f"Škála nastavena na 5.–95. percentil predikovaného Edef2 ({emin:.1f} – {emax:.1f} MPa). Chyba regrese s_e = ±{active_model['se']:.2f} MPa.")
 
-            # --- TAB 4: VYHODNOCENÍ DLE RAKOUSKÉ METODIKY RVS 2005 ---
+            # --- TAB 4: SEMAFOR (INTERVAL PREDIKCE + ORIENTAČNÍ HOMOGENITA A KONVERGENCE) ---
             with tab4:
                 if not model_valid:
                     st.info("Vytvořte nebo načtěte platný kalibrační model (s kladným sklonem) v Tabu 2.")
                 else:
-                    st.subheader(f"Vyhodnocení úseku dle rakouské metodiky RVS 2005 (Požadavek {oznaceni_ei} ≥ {target_min_e:.1f} MPa)")
+                    st.subheader(f"Semafor kvality: Jednostranný interval predikce ({conf_pct} % spolehlivost)")
 
-                    if active_model["r2"] < 0.50:
-                        st.error(f"POZOR: Kalibrace nesplňuje podmínku platnosti RVS (R² = {active_model['r2']:.3f} < 0,50). Výsledek vyhodnocení nelze považovat za průkazný.")
+                    kb_nom, kb_safe = najdi_cilove_kb(target_min_e, active_model, conf_level)
+                    conv = vyhodnot_konvergenci_pojezdu(df_final)
 
-                    eval_rvs = vyhodnot_usek_rvs(df_final, cilove_hodnoty)
+                    # Stanovení prahu orientační fialové vrstvy (vždy podmnožina zelené zóny)
+                    kb_high_thresh = None
+                    kb_high_label = ""
+                    if zobrazit_fialovou:
+                        if fialova_rezim.startswith("Násobek"):
+                            if kb_nom is not None and kb_nom > 0:
+                                kb_high_thresh = float(fialova_nasobek * kb_nom)
+                                kb_high_label = f"{fialova_nasobek:.1f}× Kb_nom = {kb_high_thresh:.1f} MN/m"
+                            else:
+                                kb_high_thresh = float(active_model['kb_max'])
+                                kb_high_label = f"Kb_max = {kb_high_thresh:.1f} MN/m (náhradní práh)"
+                        else:
+                            kb_high_thresh = float(active_model['kb_max'])
+                            kb_high_label = f"nad kalibrací Kb_max = {kb_high_thresh:.1f} MN/m"
 
-                    if eval_rvs["overall_status"] == "PASS":
-                        st.success("**CELKOVÝ VERDIKT: ÚSEK VYHOVUJE** – všechna kritéria rakouské metodiky RVS 2005 byla splněna.")
-                    elif eval_rvs["overall_status"] == "PARTIAL":
-                        st.warning(
-                            "**CELKOVÝ VERDIKT: PODMÍNĚNĚ VYHOVUJE (chybí data předchozího měřicího pojezdu)** – "
-                            "všechna plošná kritéria (1–4) jsou splněna, ale v CSV nebyl detekován druhý pojezd vpřed pro ověření konvergence (< 5 %)."
-                        )
+                    # Klasifikace na základě lokálního intervalu predikce každé buňky
+                    df_green_all = df_final[df_final['Edef2_low'] > target_min_e]
+                    df_red = df_final[df_final['Edef2_up'] < target_min_e]
+                    df_blue = df_final[(df_final['Edef2_low'] <= target_min_e) & (df_final['Edef2_up'] >= target_min_e)]
+
+                    if zobrazit_fialovou and kb_high_thresh is not None:
+                        df_purple = df_green_all[df_green_all['kb'] > kb_high_thresh]
+                        df_green = df_green_all[df_green_all['kb'] <= kb_high_thresh]
                     else:
-                        st.error("**CELKOVÝ VERDIKT: ÚSEK NEVYHOVUJE** – alespoň jedno z kritérií rakouské metodiky RVS 2005 nebylo splněno.")
-
-                    if eval_rvs["c4_triggered"]:
-                        c4_stav = "✅ SPLNĚNO" if eval_rvs["c4_ok"] else "❌ NESPLNĚNO"
-                        c4_detail = f"Aktivováno (0,8·MIN ≤ min(MV)={eval_rvs['min_mv']:.1f} ≤ MIN): max(MV) = {eval_rvs['max_mv']:.1f} vs. MAX = {cilove_hodnoty['mv_max']:.1f} ({eval_rvs['pct_le_max']:.1f} % ≤ MAX)"
-                    elif eval_rvs["min_mv"] > cilove_hodnoty["mv_min"]:
-                        c4_stav = "✅ NEAKTIVOVÁNO"
-                        c4_detail = f"Neaktivuje se (min(MV) = {eval_rvs['min_mv']:.1f} > MIN = {cilove_hodnoty['mv_min']:.1f})"
-                    else:
-                        c4_stav = "⚠️ VIZ KRITÉRIUM 2"
-                        c4_detail = f"min(MV) < 0,8·MIN; max(MV) = {eval_rvs['max_mv']:.1f} vs. MAX = {cilove_hodnoty['mv_max']:.1f}"
-
-                    if eval_rvs["c5_available"]:
-                        c5_stav = "✅ SPLNĚNO" if eval_rvs["c5_ok"] else "❌ NESPLNĚNO"
-                        c5_detail = (
-                            f"{eval_rvs['c5_pct_inc_per_pass']:+.2f} % / 1 reálný pojezd "
-                            f"(mezi měřeními vpřed {eval_rvs['c5_pct_inc_raw']:+.2f} % za Ø {eval_rvs['c5_avg_delta_passes']:.2f} pojezdů; "
-                            f"{eval_rvs['c5_mean_prev']:.1f} → {eval_rvs['c5_mean_last']:.1f}; spárováno {eval_rvs['c5_paired_pct']:.1f} % plochy)"
-                        )
-                    else:
-                        c5_stav = "⚠️ NELZE OVĚŘIT"
-                        c5_detail = "V datech není žádná buňka s ≥ 2 měřicími pojezdy vpřed."
-
-                    df_kriteria = pd.DataFrame([
-                        {
-                            "Kritérium RVS": "1. Střední hodnota (MV̄ ≥ ME)",
-                            "Požadavek": f"≥ {cilove_hodnoty['mv_me']:.1f}",
-                            "Naměřeno": f"MV̄ = {eval_rvs['mean_mv']:.1f}",
-                            "Výsledek": "✅ SPLNĚNO" if eval_rvs["c1_ok"] else "❌ NESPLNĚNO"
-                        },
-                        {
-                            "Kritérium RVS": "2. Spodní limit 100 % plochy (MV ≥ 0,8·MIN)",
-                            "Požadavek": f"100 % ≥ {cilove_hodnoty['mv_08min']:.1f}",
-                            "Naměřeno": f"{eval_rvs['pct_ge_08min']:.2f} % (min = {eval_rvs['min_mv']:.1f})",
-                            "Výsledek": "✅ SPLNĚNO" if eval_rvs["c2_ok"] else "❌ NESPLNĚNO"
-                        },
-                        {
-                            "Kritérium RVS": "3. Podíl nad minimem (≥ 90 % plochy MV ≥ MIN)",
-                            "Požadavek": f"≥ 90,0 % nad {cilove_hodnoty['mv_min']:.1f}",
-                            "Naměřeno": f"{eval_rvs['pct_ge_min']:.2f} %",
-                            "Výsledek": "✅ SPLNĚNO" if eval_rvs["c3_ok"] else "❌ NESPLNĚNO"
-                        },
-                        {
-                            "Kritérium RVS": "4. Podmíněná homogenita (pokud 0,8·MIN ≤ min ≤ MIN → 100 % ≤ 1,5·MIN)",
-                            "Požadavek": f"max ≤ {cilove_hodnoty['mv_max']:.1f} (je-li aktivováno)",
-                            "Naměřeno": c4_detail,
-                            "Výsledek": c4_stav
-                        },
-                        {
-                            "Kritérium RVS": "5. Konvergence hutnění (přírůstek MV̄ na 1 reálný pojezd < 5 %)",
-                            "Požadavek": "< +5,0 % / pojezd",
-                            "Naměřeno": c5_detail,
-                            "Výsledek": c5_stav
-                        },
-                    ])
-                    st.dataframe(df_kriteria, hide_index=True, use_container_width=True)
-
-                    if eval_rvs["trailing_rev_pct"] > 5.0:
-                        st.info(
-                            f"Provozní poznámka (vpřed/vzad): Na **{eval_rvs['trailing_rev_pct']:.1f} %** plochy následoval po posledním měřeném pojezdu vpřed "
-                            f"ještě minimálně jeden vibrační pojezd vzad (vyřazený z tuhosti Kb). Skutečné finální zhutnění je tak na straně bezpečnosti oproti zobrazené mapě."
-                        )
-
-                    if eval_rvs["c5_available"] and eval_rvs["c5_pct_inc_per_pass"] < -5.0:
-                        st.info(
-                            f"Geotechnická poznámka: Přepočtená střední hodnota MV klesla o {abs(eval_rvs['c5_pct_inc_per_pass']):.1f} % / pojezd. "
-                            f"Ověřte, zda nedochází k rozvolňování povrchu (přehutnění) nebo vytlačování okraje."
-                        )
-
-                    # Rozdělení plochy do 5 pásem RVS
-                    df_z_crit = df_final[df_final['kb'] < cilove_hodnoty['mv_08min']]
-                    df_z_tol = df_final[(df_final['kb'] >= cilove_hodnoty['mv_08min']) & (df_final['kb'] < cilove_hodnoty['mv_min'])]
-                    df_z_min_me = df_final[(df_final['kb'] >= cilove_hodnoty['mv_min']) & (df_final['kb'] < cilove_hodnoty['mv_me'])]
-                    df_z_me_max = df_final[(df_final['kb'] >= cilove_hodnoty['mv_me']) & (df_final['kb'] <= cilove_hodnoty['mv_max'])]
-                    df_z_over = df_final[df_final['kb'] > cilove_hodnoty['mv_max']]
+                        df_purple = df_final.iloc[0:0]
+                        df_green = df_green_all
 
                     cell_area = grid_size ** 2
                     total_cells = len(df_final)
                     total_area = total_cells * cell_area
-                    p_crit = 100.0 * len(df_z_crit) / total_cells
-                    p_tol = 100.0 * len(df_z_tol) / total_cells
-                    p_min_me = 100.0 * len(df_z_min_me) / total_cells
-                    p_me_max = 100.0 * len(df_z_me_max) / total_cells
-                    p_over = 100.0 * len(df_z_over) / total_cells
+                    pct_g = 100.0 * len(df_green) / total_cells
+                    pct_p = 100.0 * len(df_purple) / total_cells
+                    pct_ok_total = pct_g + pct_p
+                    pct_b = 100.0 * len(df_blue) / total_cells
+                    pct_r = 100.0 * len(df_red) / total_cells
 
-                    m1, m2, m3, m4, m5 = st.columns(5)
-                    m1.metric("Hodnocená plocha", f"{total_area:.1f} m²")
-                    m2.metric("🟥 < 0,8·MIN (0 %)", f"{p_crit:.1f} %", f"{len(df_z_crit)*cell_area:.1f} m²", delta_color="off")
-                    m3.metric("🟧 0,8·MIN – MIN (≤10 %)", f"{p_tol:.1f} %", f"{len(df_z_tol)*cell_area:.1f} m²", delta_color="off")
-                    m4.metric("🟩 MIN – MAX", f"{p_min_me + p_me_max:.1f} %", f"{(len(df_z_min_me)+len(df_z_me_max))*cell_area:.1f} m²", delta_color="off")
-                    m5.metric("🟪 > MAX (1,5·MIN)", f"{p_over:.1f} %", f"{len(df_z_over)*cell_area:.1f} m²", delta_color="off")
+                    if zobrazit_fialovou:
+                        m1, m2, m3, m4, m5 = st.columns(5)
+                        m1.metric("Hodnocená plocha", f"{total_area:.1f} m²", f"Vyhovuje celkem: {pct_ok_total:.1f} %", delta_color="off")
+                        m2.metric("🟩 Vyhovuje (cílové)", f"{pct_g:.1f} %", f"{len(df_green)*cell_area:.1f} m²", delta_color="off")
+                        m3.metric("🟪 Vyhovuje – vysoká tuhost", f"{pct_p:.1f} %", f"{len(df_purple)*cell_area:.1f} m² (orientační)", delta_color="off")
+                        m4.metric("🟦 Pásmo nejistoty (TDS)", f"{pct_b:.1f} %", f"{len(df_blue)*cell_area:.1f} m²", delta_color="off")
+                        m5.metric("🟥 Riziko nedohutnění", f"{pct_r:.1f} %", f"{len(df_red)*cell_area:.1f} m²", delta_color="off")
+                    else:
+                        m1, m2, m3, m4 = st.columns(4)
+                        m1.metric("Hodnocená plocha", f"{total_area:.1f} m²")
+                        m2.metric("🟩 Vyhovuje", f"{pct_g:.1f} %", f"{len(df_green)*cell_area:.1f} m²", delta_color="off")
+                        m3.metric("🟦 Pásmo nejistoty (TDS)", f"{pct_b:.1f} %", f"{len(df_blue)*cell_area:.1f} m²", delta_color="off")
+                        m4.metric("🟥 Riziko nedohutnění", f"{pct_r:.1f} %", f"{len(df_red)*cell_area:.1f} m²", delta_color="off")
 
-                    extrap_mask = (df_final['kb'] < active_model['mv_min']) | (df_final['kb'] > active_model['mv_max'])
+                    # Orientační provozní diagnostika pojezdů a konvergence (dvouvrstvá kinematika vpřed/vzad)
+                    o1, o2, o3 = st.columns(3)
+                    if conv["available"]:
+                        o1.metric(
+                            "Konvergence hutnění (cíl < 5 % / pojezd)",
+                            f"{conv['pct_per_pass']:+.2f} % / pojezd",
+                            f"{'Stabilizováno' if conv['ok'] else 'Vrstva stále sedá'} (surově {conv['pct_raw']:+.1f} % za Ø {conv['avg_delta_passes']:.2f} pojezdů; {conv['paired_pct']:.0f} % plochy)",
+                            delta_color="normal" if conv["ok"] else "inverse"
+                        )
+                    else:
+                        o1.metric("Konvergence hutnění", "Nelze určit", "Chybí buňky s ≥ 2 pojezdy vpřed", delta_color="off")
+
+                    o2.metric(
+                        "Ø Počet vibračních pojezdů",
+                        f"{df_final['pass_count_total'].mean():.1f}× celkem",
+                        f"z toho měřicích vpřed: {df_final['pass_count_fwd'].mean():.1f}×",
+                        delta_color="off"
+                    )
+                    o3.metric(
+                        "Finální pojezd vzad po posledním měření",
+                        f"{conv['trailing_rev_pct']:.1f} % plochy",
+                        "Na straně bezpečnosti oproti mapě" if conv["trailing_rev_pct"] > 5.0 else "Poslední pojezd byl měřicí vpřed",
+                        delta_color="off"
+                    )
+
+                    # Upozornění na extrapolaci mimo kalibrovaný rozsah Kb
+                    extrap_mask = (df_final['kb'] < active_model['kb_min']) | (df_final['kb'] > active_model['kb_max'])
                     extrap_pct = 100.0 * extrap_mask.mean()
                     if extrap_pct > 5.0:
                         st.warning(
                             f"Pozor na extrapolaci: **{extrap_pct:.1f} %** plochy leží mimo kalibrovaný rozsah "
-                            f"MV ({active_model['mv_min']:.1f}–{active_model['mv_max']:.1f})."
+                            f"Kb ({active_model['kb_min']:.1f}–{active_model['kb_max']:.1f} MN/m). V těchto místech interval predikce přirozeně narůstá."
                         )
 
                     fig4 = go.Figure()
-                    tr_crit = generuj_mrizku_trace(df_z_crit, grid_size, avg_lat, 'rgba(239, 68, 68, 0.92)', 'Turbo', 0, 1, f"MV < 0,8·MIN ({p_crit:.1f} %) – nepřípustné")
-                    tr_tol = generuj_mrizku_trace(df_z_tol, grid_size, avg_lat, 'rgba(249, 115, 22, 0.90)', 'Turbo', 0, 1, f"0,8·MIN ≤ MV < MIN ({p_tol:.1f} %) – max. 10 %")
-                    tr_min_me = generuj_mrizku_trace(df_z_min_me, grid_size, avg_lat, 'rgba(134, 239, 172, 0.90)', 'Turbo', 0, 1, f"MIN ≤ MV < ME ({p_min_me:.1f} %)")
-                    tr_me_max = generuj_mrizku_trace(df_z_me_max, grid_size, avg_lat, 'rgba(22, 163, 74, 0.90)', 'Turbo', 0, 1, f"ME ≤ MV ≤ MAX ({p_me_max:.1f} %)")
-                    tr_over = generuj_mrizku_trace(df_z_over, grid_size, avg_lat, 'rgba(147, 51, 234, 0.85)', 'Turbo', 0, 1, f"MV > MAX = 1,5·MIN ({p_over:.1f} %)")
+                    trace_green = generuj_mrizku_trace(df_green, grid_size, avg_lat, 'rgba(34, 197, 94, 0.9)', 'Turbo', 0, 1, f"Vyhovuje – cílové pásmo ({pct_g:.1f} %)")
+                    trace_purple = generuj_mrizku_trace(df_purple, grid_size, avg_lat, 'rgba(147, 51, 234, 0.85)', 'Turbo', 0, 1, f"Vyhovuje – vysoká tuhost > {kb_high_thresh:.1f} ({pct_p:.1f} %)") if (zobrazit_fialovou and kb_high_thresh is not None) else None
+                    trace_blue = generuj_mrizku_trace(df_blue, grid_size, avg_lat, 'rgba(59, 130, 246, 0.9)', 'Turbo', 0, 1, f"Nejistota – cílená SZZ ({pct_b:.1f} %)")
+                    trace_red = generuj_mrizku_trace(df_red, grid_size, avg_lat, 'rgba(239, 68, 68, 0.9)', 'Turbo', 0, 1, f"Riziko – pod limitem ({pct_r:.1f} %)")
 
-                    for tr in (tr_crit, tr_tol, tr_min_me, tr_me_max, tr_over):
+                    for tr in (trace_green, trace_purple, trace_blue, trace_red):
                         if tr:
                             tr.showlegend = True
                             fig4.add_trace(tr)
@@ -1077,23 +978,44 @@ if uploaded_file is not None:
                             x=df_kor['Lon'], y=df_kor['Lat'], mode='markers+text',
                             marker=dict(symbol='cross', size=12, color='white', line=dict(color='black', width=1)),
                             text=df_kor['ID'], textposition="top right", textfont=dict(color="black", size=12, weight="bold"),
-                            hovertext=df_kor['Ei'].astype(str) + " MPa", name="Zkoušky", showlegend=False
+                            hovertext=df_kor['Edef2'].astype(str) + " MPa", name="Zkoušky", showlegend=False
                         ))
 
-                    fig4.update_layout(yaxis=map_layout, height=650, margin=dict(l=0, r=0, t=0, b=0), showlegend=True, legend=dict(yanchor="top", y=0.99, xanchor="left", x=0.01))
+                    fig4.update_layout(yaxis=map_layout, height=660, margin=dict(l=0, r=0, t=0, b=0), showlegend=True, legend=dict(yanchor="top", y=0.99, xanchor="left", x=0.01))
                     fig4.update_xaxes(autorange="reversed")
                     st.plotly_chart(fig4, use_container_width=True)
 
+                    # Distribuční histogram Kb s cílovými prahy pro strojníka a TDS
                     fig_hist = go.Figure()
-                    fig_hist.add_trace(go.Histogram(x=df_final['kb'], nbinsx=40, marker_color='#3b82f6', opacity=0.75, name='Rozdělení MV (poslední pojezd vpřed)'))
-                    fig_hist.add_vline(x=cilove_hodnoty['mv_08min'], line_dash="dot", line_color="#dc2626", annotation_text=f"0,8·MIN ({cilove_hodnoty['mv_08min']:.1f})")
-                    fig_hist.add_vline(x=cilove_hodnoty['mv_min'], line_dash="dash", line_color="#f97316", annotation_text=f"MIN ({cilove_hodnoty['mv_min']:.1f})")
-                    fig_hist.add_vline(x=cilove_hodnoty['mv_me'], line_dash="dash", line_color="#16a34a", annotation_text=f"ME ({cilove_hodnoty['mv_me']:.1f})")
-                    fig_hist.add_vline(x=eval_rvs['mean_mv'], line_width=2.5, line_color="#111827", annotation_text=f"MV̄ ({eval_rvs['mean_mv']:.1f})", annotation_position="bottom right")
-                    fig_hist.add_vline(x=cilove_hodnoty['mv_max'], line_dash="dot", line_color="#7c3aed", annotation_text=f"MAX ({cilove_hodnoty['mv_max']:.1f})")
-                    fig_hist.update_layout(title="Distribuce hodnot MV na úseku oproti limitům RVS", xaxis_title="MV (Kb)", yaxis_title="Počet buněk mřížky", height=320, margin=dict(l=20, r=20, t=40, b=30))
+                    fig_hist.add_trace(go.Histogram(x=df_final['kb'], nbinsx=40, marker_color='#3b82f6', opacity=0.72, name='Rozdělení Kb (poslední pojezd vpřed)'))
+                    if kb_nom is not None and kb_nom > 0:
+                        fig_hist.add_vline(x=kb_nom, line_dash="dot", line_color="#6b7280", annotation_text=f"Kb_nom ({kb_nom:.1f})")
+                    if kb_safe is not None:
+                        fig_hist.add_vline(x=kb_safe, line_dash="dash", line_color="#16a34a", annotation_text=f"Kb_cíl ({kb_safe:.1f})")
+                    if zobrazit_fialovou and kb_high_thresh is not None:
+                        fig_hist.add_vline(x=kb_high_thresh, line_dash="dot", line_color="#7c3aed", annotation_text=f"Vysoká tuhost ({kb_high_thresh:.1f})")
+                    fig_hist.add_vline(x=float(df_final['kb'].mean()), line_width=2, line_color="#111827", annotation_text=f"Průměr ({df_final['kb'].mean():.1f})", annotation_position="bottom right")
+                    fig_hist.update_layout(title="Distribuce hodnot Kb na úseku oproti cílovým prahům", xaxis_title="Kb [MN/m]", yaxis_title="Počet buněk mřížky", height=300, margin=dict(l=20, r=20, t=40, b=30))
                     st.plotly_chart(fig_hist, use_container_width=True)
+
+                    kb_info = f"Nominální Kb pro {target_min_e:.0f} MPa = **{kb_nom:.1f} MN/m**"
+                    if kb_safe is not None:
+                        kb_info += f" &nbsp;|&nbsp; Bezpečná cílová hodnota do kabiny (**zelená zóna, {conf_pct} %**) = **≥ {kb_safe:.1f} MN/m**"
+
+                    purple_desc = (
+                        f"\n* 🟪 **Fialová (Orientační – vysoká tuhost > {kb_high_label}):** Podmnožina vyhovující plochy. "
+                        f"Únosnost je splněna; slouží TDS k posouzení homogenity, tuhého podloží či rizika *double-jumpu*."
+                    ) if (zobrazit_fialovou and kb_high_thresh is not None) else ""
+
+                    st.markdown(
+                        f"**Parametry vyhodnocení (Cíl = {target_min_e:.1f} MPa | s_e = ±{active_model['se']:.1f} MPa | t({conf_pct} %, df={active_model['n']-2}) = {t_crit_val:.2f}):**\n"
+                        f"* {kb_info}\n"
+                        f"* 🟩 **Zelená (Vyhovuje):** Dolní mez predikce buňky **> {target_min_e:.1f} MPa** ({conf_pct}% statistická spolehlivost splnění limitu)."
+                        f"{purple_desc}\n"
+                        f"* 🟦 **Modrá (Pásmo nejistoty):** Požadavek {target_min_e:.1f} MPa leží uvnitř intervalu predikce – doporučeno pro cílenou kontrolu SZZ (místo zbytečného přehutňování).\n"
+                        f"* 🟥 **Červená (Riziko):** Horní mez predikce buňky **< {target_min_e:.1f} MPa** – vyžaduje dohutnění nebo geotechnické vysvětlení (např. neopřený okraj bez boční opory)."
+                    )
         else:
-            st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy vpřed s platnou hodnotou MV).")
+            st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy vpřed s platnou hodnotou Kb).")
     else:
         st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy).")
