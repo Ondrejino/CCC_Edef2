@@ -19,7 +19,7 @@ st.set_page_config(page_title="CCC Vyhodnocení dle RVS (D. Adam)", layout="wide
 st.title("CCC Kalibrace a Vyhodnocení (Rakouská metodika RVS 2005)")
 st.caption(
     "Kontinuální kontrola hutnění s kalibrací dle rakouských předpisů (RVS / D. Adam): "
-    "lineární korelace MV = f(Ei), odvození cílových prahů (0,8·MIN, MIN, ME, MAX) a kontrola konvergence pojezdů (< 5 %)."
+    "tuhost MV (Kb) hodnocena výhradně z pojezdů vpřed, počet pojezdů a konvergence (< 5 % / pojezd) ze všech vibračních pojezdů (vpřed i vzad)."
 )
 
 # --- 2. DATA PARSER ---
@@ -144,11 +144,12 @@ def vypocti_cilove_hodnoty_rvs(target_ei, model):
 def vyhodnot_usek_rvs(df_grid, cil):
     """
     Vyhodnotí všech 5 podmínek rakouské metodiky RVS 2005 nad rastrovanou plochou:
-      1. Střední hodnota MV >= ME
+      1. Střední hodnota MV >= ME (z posledních měřicích pojezdů vpřed)
       2. 100 % měřených hodnot MV >= 0,8 * MIN
       3. >= 90 % měřených hodnot MV >= MIN
       4. Pokud 0,8 * MIN <= min(MV) <= MIN, pak 100 % hodnot musí splnit MV <= MAX (= 1,5 * MIN)
-      5. Přírůstek střední hodnoty MV oproti předchozímu přejezdu < 5 %
+      5. Přírůstek střední hodnoty MV na 1 reálný hutnicí pojezd < 5 %
+         (zohledňuje skutečný počet pojezdů delta_passes včetně vibračního couvání mezi měřeními vpřed)
     """
     vals = df_grid['kb'].values
     n_total = len(vals)
@@ -172,24 +173,37 @@ def vyhodnot_usek_rvs(df_grid, cil):
     elif min_mv > cil["mv_min"]:
         c4_ok = True
     else:
-        # min_mv < 0.8 MIN -> kritérium 2 už selhalo; pro informaci kontrolujeme, zda je překročeno i MAX
         c4_ok = (max_mv <= cil["mv_max"])
 
-    # Kritérium 5 – přírůstek průměrného MV mezi posledním a předchozím pojezdem (< 5 %)
-    df_paired = df_grid.dropna(subset=['kb_prev'])
+    # Kritérium 5 – přírůstek průměrného MV přepočtený na 1 reálný pojezd (< 5 %)
+    df_paired = df_grid.dropna(subset=['kb_prev', 'delta_passes'])
+    df_paired = df_paired[df_paired['delta_passes'] > 0]
     c5_paired_pct = float(100.0 * len(df_paired) / n_total) if n_total > 0 else 0.0
+
     if len(df_paired) > 0 and float(df_paired['kb_prev'].mean()) > 0:
         c5_available = True
         c5_mean_last = float(df_paired['kb'].mean())
         c5_mean_prev = float(df_paired['kb_prev'].mean())
-        c5_pct_inc = ((c5_mean_last - c5_mean_prev) / c5_mean_prev) * 100.0
-        c5_ok = c5_pct_inc < 5.0
+        c5_avg_delta_passes = float(df_paired['delta_passes'].mean())
+        c5_pct_inc_raw = ((c5_mean_last - c5_mean_prev) / c5_mean_prev) * 100.0
+
+        ratio = c5_mean_last / c5_mean_prev
+        if ratio > 0 and c5_avg_delta_passes > 0:
+            c5_pct_inc_per_pass = ((ratio ** (1.0 / c5_avg_delta_passes)) - 1.0) * 100.0
+        else:
+            c5_pct_inc_per_pass = c5_pct_inc_raw / max(c5_avg_delta_passes, 1.0)
+
+        c5_ok = c5_pct_inc_per_pass < 5.0
     else:
         c5_available = False
         c5_mean_last = None
         c5_mean_prev = None
-        c5_pct_inc = None
+        c5_avg_delta_passes = None
+        c5_pct_inc_raw = None
+        c5_pct_inc_per_pass = None
         c5_ok = None
+
+    trailing_rev_pct = float(100.0 * (df_grid['trailing_rev_passes'] > 0).mean()) if n_total > 0 else 0.0
 
     core_ok = c1_ok and c2_ok and c3_ok and c4_ok
     if core_ok and c5_available and c5_ok:
@@ -213,10 +227,13 @@ def vyhodnot_usek_rvs(df_grid, cil):
         "c4_ok": c4_ok,
         "c5_available": c5_available,
         "c5_ok": c5_ok,
-        "c5_pct_inc": c5_pct_inc,
+        "c5_pct_inc_per_pass": c5_pct_inc_per_pass,
+        "c5_pct_inc_raw": c5_pct_inc_raw,
+        "c5_avg_delta_passes": c5_avg_delta_passes,
         "c5_mean_last": c5_mean_last,
         "c5_mean_prev": c5_mean_prev,
         "c5_paired_pct": c5_paired_pct,
+        "trailing_rev_pct": trailing_rev_pct,
         "overall_status": overall_status,
     }
 
@@ -262,7 +279,7 @@ def vytvor_geometrii_pasu(df_geom, width_m):
 
     return c1_lon, c1_lat, c2_lon, c2_lat, c3_lon, c3_lat, c4_lon, c4_lat
 
-@st.cache_data(show_spinner="Počítám geodetickou kinematiku...")
+@st.cache_data(show_spinner="Počítám geodetickou kinematiku (všechny vibrační pojezdy vpřed i vzad)...")
 def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_speed, col_dir, offset_fwd, offset_right, min_speed_kmh, roller_width):
     df = df_raw.copy()
     for col in [col_lat, col_lon, col_stiff, col_vib]:
@@ -304,30 +321,31 @@ def zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_
 
     df['is_vibrating'] = pd.to_numeric(df[col_vib].astype(str).str.replace(',', '.'), errors='coerce').fillna(0) > 0.1
 
+    # Ponecháváme VŠECHNY vibrační pojezdy (vpřed i vzad), aby se spočítal skutečný počet pojezdů a krok mezi měřeními vpřed
     df_valid = df[df['speed_kmh'] >= min_speed_kmh].copy()
-    df_fwd_vib = df_valid[(df_valid['is_vibrating'] == True) & (df_valid['is_reverse'] == False)].copy()
+    df_vib = df_valid[df_valid['is_vibrating'] == True].copy()
 
-    if not df_fwd_vib.empty:
-        _, _, dist_valid = geod.inv(df_fwd_vib['drum_lon'].shift().bfill().values, df_fwd_vib['drum_lat'].shift().bfill().values, df_fwd_vib['drum_lon'].values, df_fwd_vib['drum_lat'].values)
-        df_fwd_vib['step_dist'] = np.clip(dist_valid, 0.1, 10.0)
+    if not df_vib.empty:
+        _, _, dist_valid = geod.inv(df_vib['drum_lon'].shift().bfill().values, df_vib['drum_lat'].shift().bfill().values, df_vib['drum_lon'].values, df_vib['drum_lat'].values)
+        df_vib['step_dist'] = np.clip(dist_valid, 0.1, 10.0)
 
-        c1x, c1y, c2x, c2y, c3x, c3y, c4x, c4y = vytvor_geometrii_pasu(df_fwd_vib, roller_width)
-        df_fwd_vib['c1x'], df_fwd_vib['c1y'] = c1x, c1y
-        df_fwd_vib['c2x'], df_fwd_vib['c2y'] = c2x, c2y
-        df_fwd_vib['c3x'], df_fwd_vib['c3y'] = c3x, c3y
-        df_fwd_vib['c4x'], df_fwd_vib['c4y'] = c4x, c4y
+        c1x, c1y, c2x, c2y, c3x, c3y, c4x, c4y = vytvor_geometrii_pasu(df_vib, roller_width)
+        df_vib['c1x'], df_vib['c1y'] = c1x, c1y
+        df_vib['c2x'], df_vib['c2y'] = c2x, c2y
+        df_vib['c3x'], df_vib['c3y'] = c3x, c3y
+        df_vib['c4x'], df_vib['c4y'] = c4x, c4y
 
-    return df_fwd_vib
+    return df_vib
 
-# --- 5. EXAKTNÍ RASTERIZACE PŘES MATPLOTLIB PATH (VČETNĚ HISTORIE POJEZDŮ) ---
-@st.cache_data(show_spinner="Rasterizuji polygony a detekuji jednotlivé pojezdy...")
+# --- 5. EXAKTNÍ RASTERIZACE PŘES MATPLOTLIB PATH (DVOUVRSTVÁ HISTORIE POJEZDŮ) ---
+@st.cache_data(show_spinner="Rasterizuji polygony a páruji pojezdy vpřed/vzad...")
 def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0):
     if df.empty:
         return pd.DataFrame()
 
-    df_work = df[['c1x', 'c1y', 'c2x', 'c2y', 'c3x', 'c3y', 'c4x', 'c4y', col_stiff, 'parsed_time']].copy()
-    df_work.columns = ['c1x', 'c1y', 'c2x', 'c2y', 'c3x', 'c3y', 'c4x', 'c4y', 'kb', 'time']
-    df_work = df_work.dropna(subset=['kb'])
+    df_work = df[['c1x', 'c1y', 'c2x', 'c2y', 'c3x', 'c3y', 'c4x', 'c4y', col_stiff, 'parsed_time', 'is_reverse']].copy()
+    df_work.columns = ['c1x', 'c1y', 'c2x', 'c2y', 'c3x', 'c3y', 'c4x', 'c4y', 'kb', 'time', 'is_reverse']
+    # Pro pojezdy vzad nemusí být Kb přítomné – neshazujeme je předem, aby nechyběly v počtu pojezdů
     if df_work.empty:
         return pd.DataFrame()
 
@@ -339,10 +357,11 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0)
     c3x_m, c3y_m = df_work['c3x'].values * lon_f, df_work['c3y'].values * lat_f
     c4x_m, c4y_m = df_work['c4x'].values * lon_f, df_work['c4y'].values * lat_f
 
-    kbs = df_work['kb'].values
-    times = df_work['time'].values
+    kbs = df_work['kb'].values.astype(float)
+    times = pd.to_datetime(df_work['time'], utc=True).dt.tz_localize(None).to_numpy()
+    revs = df_work['is_reverse'].values.astype(bool)
 
-    raster_records = []
+    rec_x, rec_y, rec_kb, rec_time, rec_rev = [], [], [], [], []
     for i in range(len(df_work)):
         xs = [c1x_m[i], c2x_m[i], c3x_m[i], c4x_m[i]]
         ys = [c1y_m[i], c2y_m[i], c3y_m[i], c4y_m[i]]
@@ -359,20 +378,28 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0)
         pts = np.column_stack((xx.flatten(), yy.flatten()))
 
         mask = poly_path.contains_points(pts)
-        for pt in pts[mask]:
-            raster_records.append({
-                'grid_x_m': pt[0] - grid_size / 2,
-                'grid_y_m': pt[1] - grid_size / 2,
-                'kb': kbs[i],
-                'time': times[i]
-            })
+        if np.any(mask):
+            hit = pts[mask]
+            n_hit = len(hit)
+            rec_x.append(np.round(hit[:, 0] - grid_size / 2, 4))
+            rec_y.append(np.round(hit[:, 1] - grid_size / 2, 4))
+            rec_kb.append(np.full(n_hit, kbs[i], dtype=float))
+            rec_time.append(np.repeat(times[i], n_hit))
+            rec_rev.append(np.full(n_hit, revs[i], dtype=bool))
 
-    df_raster = pd.DataFrame(raster_records)
-    if df_raster.empty:
+    if not rec_x:
         return pd.DataFrame()
 
-    # Detekce samostatných pojezdů v každé buňce (nový pojezd při časovém rozestupu > min_pass_gap_s)
-    df_raster['time'] = pd.to_datetime(df_raster['time'])
+    df_raster = pd.DataFrame({
+        'grid_x_m': np.concatenate(rec_x),
+        'grid_y_m': np.concatenate(rec_y),
+        'kb': np.concatenate(rec_kb),
+        'time': np.concatenate(rec_time),
+        'is_reverse': np.concatenate(rec_rev),
+    })
+
+    # Detekce jednotlivých reálných pojezdů v buňce:
+    # nový pojezd = jiná buňka NEBO časový rozestup > min_pass_gap_s NEBO změna směru jízdy (vpřed <-> vzad)
     df_raster = df_raster.sort_values(['grid_x_m', 'grid_y_m', 'time']).reset_index(drop=True)
 
     same_cell = (
@@ -380,24 +407,49 @@ def rasterizuj_do_mrizky(df, grid_size, avg_lat, col_stiff, min_pass_gap_s=15.0)
         (df_raster['grid_y_m'] == df_raster['grid_y_m'].shift())
     )
     dt_sec = df_raster['time'].diff().dt.total_seconds().fillna(0.0)
-    new_pass = (~same_cell) | (dt_sec > min_pass_gap_s)
+    dir_changed = (df_raster['is_reverse'] != df_raster['is_reverse'].shift()).fillna(False)
+    new_pass = (~same_cell) | (dt_sec > min_pass_gap_s) | dir_changed
     df_raster['pass_seq'] = new_pass.cumsum()
 
     df_passes = df_raster.groupby('pass_seq', as_index=False).agg(
         grid_x_m=('grid_x_m', 'first'),
         grid_y_m=('grid_y_m', 'first'),
         kb=('kb', 'last'),
-        time=('time', 'last')
+        time=('time', 'last'),
+        is_reverse=('is_reverse', 'first')
     )
 
-    df_passes['pass_rank_from_end'] = df_passes.groupby(['grid_x_m', 'grid_y_m']).cumcount(ascending=False)
-    pass_counts = df_passes.groupby(['grid_x_m', 'grid_y_m']).size().rename('pass_count').reset_index()
+    # Pořadové číslo každého reálného vibračního pojezdu (vpřed i vzad) v buňce
+    df_passes['pass_idx'] = df_passes.groupby(['grid_x_m', 'grid_y_m']).cumcount() + 1
+    cell_totals = df_passes.groupby(['grid_x_m', 'grid_y_m'], as_index=False).agg(
+        pass_count_total=('pass_idx', 'max'),
+        rev_pass_count=('is_reverse', 'sum')
+    )
 
-    df_last = df_passes[df_passes['pass_rank_from_end'] == 0][['grid_x_m', 'grid_y_m', 'kb', 'time']].copy()
-    df_prev = df_passes[df_passes['pass_rank_from_end'] == 1][['grid_x_m', 'grid_y_m', 'kb']].rename(columns={'kb': 'kb_prev'})
+    # Hodnoty tuhosti Kb bereme výhradně z pojezdů VPŘED (kde senzor měří správně)
+    df_fwd_passes = df_passes[(~df_passes['is_reverse']) & (df_passes['kb'].notna())].copy()
+    if df_fwd_passes.empty:
+        return pd.DataFrame()
 
-    df_final = df_last.merge(df_prev, on=['grid_x_m', 'grid_y_m'], how='left')
-    df_final = df_final.merge(pass_counts, on=['grid_x_m', 'grid_y_m'], how='left')
+    df_fwd_passes['fwd_rank_from_end'] = df_fwd_passes.groupby(['grid_x_m', 'grid_y_m']).cumcount(ascending=False)
+    fwd_counts = df_fwd_passes.groupby(['grid_x_m', 'grid_y_m']).size().rename('pass_count_fwd').reset_index()
+
+    df_last_fwd = df_fwd_passes[df_fwd_passes['fwd_rank_from_end'] == 0][['grid_x_m', 'grid_y_m', 'kb', 'time', 'pass_idx']].rename(
+        columns={'pass_idx': 'last_fwd_pass_idx'}
+    )
+    df_prev_fwd = df_fwd_passes[df_fwd_passes['fwd_rank_from_end'] == 1][['grid_x_m', 'grid_y_m', 'kb', 'pass_idx']].rename(
+        columns={'kb': 'kb_prev', 'pass_idx': 'prev_fwd_pass_idx'}
+    )
+
+    df_final = df_last_fwd.merge(df_prev_fwd, on=['grid_x_m', 'grid_y_m'], how='left')
+    df_final = df_final.merge(cell_totals, on=['grid_x_m', 'grid_y_m'], how='left')
+    df_final = df_final.merge(fwd_counts, on=['grid_x_m', 'grid_y_m'], how='left')
+
+    # Skutečný počet pojezdů (vpřed+vzad) mezi předposledním a posledním měřením vpřed
+    df_final['delta_passes'] = df_final['last_fwd_pass_idx'] - df_final['prev_fwd_pass_idx']
+    # Počet vibračních pojezdů vzad, které ještě proběhly PO posledním měření vpřed
+    df_final['trailing_rev_passes'] = df_final['pass_count_total'] - df_final['last_fwd_pass_idx']
+
     df_final['cell_lon'] = (df_final['grid_x_m'] + grid_size / 2) / lon_f
     df_final['cell_lat'] = (df_final['grid_y_m'] + grid_size / 2) / lat_f
     return df_final.reset_index(drop=True)
@@ -466,8 +518,8 @@ with st.sidebar:
         grid_size = st.slider("Přesnost Mřížky (m)", 0.2, 1.0, 0.5, 0.1)
         min_speed_kmh = st.number_input("Filtr stání (km/h)", value=0.5, step=0.1)
         min_pass_gap_s = st.number_input(
-            "Min. odstup mezi pojezdy (s)", value=15.0, min_value=2.0, step=5.0,
-            help="Minimální časový odstup průjezdu stejnou buňkou, aby byl zaznamenán jako nový pojezd (pro kontrolu přírůstku < 5 %)."
+            "Min. odstup mezi pojezdy téhož směru (s)", value=15.0, min_value=2.0, step=5.0,
+            help="Nový pojezd se započítá při změně směru (vpřed/vzad) nebo při návratu do buňky po tomto časovém rozestupu."
         )
 
         st.header("📍 4. Kalibrace a Požadavky (RVS)")
@@ -527,11 +579,11 @@ with st.sidebar:
 
 # --- 7. HLAVNÍ LOGIKA A VIZUALIZACE ---
 if uploaded_file is not None:
-    df_fwd_vib = zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_speed, col_dir, offset_fwd, offset_right, min_speed_kmh, roller_width)
+    df_vib = zpracuj_geodata(df_raw, col_lat, col_lon, col_stiff, col_vib, col_time, col_speed, col_dir, offset_fwd, offset_right, min_speed_kmh, roller_width)
 
-    if not df_fwd_vib.empty:
-        avg_lat = df_fwd_vib['drum_lat'].mean()
-        df_final = rasterizuj_do_mrizky(df_fwd_vib, grid_size, avg_lat, col_stiff, min_pass_gap_s=min_pass_gap_s)
+    if not df_vib.empty:
+        avg_lat = df_vib['drum_lat'].mean()
+        df_final = rasterizuj_do_mrizky(df_vib, grid_size, avg_lat, col_stiff, min_pass_gap_s=min_pass_gap_s)
 
         if not df_final.empty:
             cos_corr = 1 / np.cos(np.radians(avg_lat))
@@ -587,8 +639,13 @@ if uploaded_file is not None:
                 i1, i2, i3, i4 = st.columns(4)
                 i1.metric("Odhadovaná délka úseku", f"{delka_useku_m:.1f} m", "Min. 100 m (dop. 200–500 m)", delta_color="off")
                 i2.metric("Odhadovaná šířka úseku", f"{sirka_useku_m:.1f} m")
-                i3.metric("Střední hodnota MV", f"{df_final['kb'].mean():.1f}")
-                i4.metric("Průměrný počet pojezdů", f"{df_final['pass_count'].mean():.1f}×", f"Max {int(df_final['pass_count'].max())}×", delta_color="off")
+                i3.metric("Střední hodnota MV (vpřed)", f"{df_final['kb'].mean():.1f}")
+                i4.metric(
+                    "Ø Počet pojezdů (celkem)",
+                    f"{df_final['pass_count_total'].mean():.1f}×",
+                    f"z toho vpřed: {df_final['pass_count_fwd'].mean():.1f}× | max {int(df_final['pass_count_total'].max())}×",
+                    delta_color="off"
+                )
 
                 fig1 = go.Figure()
                 zmin, zmax = np.nanpercentile(df_final['kb'], 5), np.nanpercentile(df_final['kb'], 95)
@@ -641,7 +698,6 @@ if uploaded_file is not None:
                             active_model = model
                             cilove_hodnoty, cil_err = vypocti_cilove_hodnoty_rvs(target_min_e, active_model)
 
-                            # Kontrola podmínek kalibračního úseku RVS
                             zony_pocty = active_data['Zóna MV'].value_counts()
                             n_low = int(zony_pocty.get("Nízké (○)", 0))
                             n_med = int(zony_pocty.get("Střední (◇)", 0))
@@ -703,7 +759,6 @@ if uploaded_file is not None:
                                 t3.metric(f"ME (pro 1,05·Ei = {cilove_hodnoty['ei_105']:.1f} MPa)", f"{cilove_hodnoty['mv_me']:.1f}")
                                 t4.metric("MAX = 1,5 · MIN (podmíněně ≤)", f"{cilove_hodnoty['mv_max']:.1f}")
 
-                            # Graf 3: MV (osa Y) vs. Ei (osa X) s rozlišením nízkých/středních/vysokých MV
                             x_min_g = min(float(active_data['Ei'].min()), target_min_e * 0.90) * 0.92
                             x_max_g = max(float(active_data['Ei'].max()), target_min_e * 1.10) * 1.08
                             x_line = np.linspace(max(0.0, x_min_g), x_max_g, 120)
@@ -735,12 +790,10 @@ if uploaded_file is not None:
                                 ))
 
                             if cilove_hodnoty is not None:
-                                # Svislé čáry 0.95 Ei, Ei, 1.05 Ei
                                 fig2.add_vline(x=cilove_hodnoty['ei_095'], line_dash="dash", line_color="#f97316", annotation_text=f"0,95·Ei ({cilove_hodnoty['ei_095']:.1f})")
                                 fig2.add_vline(x=target_min_e, line_dash="dot", line_color="#6b7280", annotation_text=f"Ei ({target_min_e:.1f})", annotation_position="bottom right")
                                 fig2.add_vline(x=cilove_hodnoty['ei_105'], line_dash="dash", line_color="#16a34a", annotation_text=f"1,05·Ei ({cilove_hodnoty['ei_105']:.1f})")
 
-                                # Vodorovné prahy 0.8 MIN, MIN, ME, MAX
                                 fig2.add_hline(y=cilove_hodnoty['mv_08min'], line_dash="dot", line_color="#dc2626", annotation_text=f"0,8·MIN = {cilove_hodnoty['mv_08min']:.1f}")
                                 fig2.add_hline(y=cilove_hodnoty['mv_min'], line_dash="dash", line_color="#f97316", annotation_text=f"MIN = {cilove_hodnoty['mv_min']:.1f}")
                                 fig2.add_hline(y=cilove_hodnoty['mv_me'], line_dash="dash", line_color="#16a34a", annotation_text=f"ME = {cilove_hodnoty['mv_me']:.1f}")
@@ -753,7 +806,6 @@ if uploaded_file is not None:
                             )
                             st.plotly_chart(fig2, use_container_width=True)
 
-                            # Export hotové kalibrace do JSON
                             with st.expander("💾 Exportovat kalibraci RVS pro přenos na kontrolovaný úsek (.json)"):
                                 col_e1, col_e2 = st.columns(2)
                                 cal_name = col_e1.text_input("Název kalibrace / úseku", value="RVS_kalibrace")
@@ -792,7 +844,6 @@ if uploaded_file is not None:
                         if active_model.get("poznamka"):
                             st.caption(f"Poznámka: {active_model['poznamka']} | Typ: {active_model.get('typ_zkousky', '—')} | Vytvořeno: {active_model.get('vytvoreno', '—')}")
 
-                        # Kontrola shody nastavení stroje oproti kalibraci
                         sp = active_model.get("stroj_parametry", {})
                         diffs = []
                         if sp:
@@ -901,18 +952,16 @@ if uploaded_file is not None:
 
                     eval_rvs = vyhodnot_usek_rvs(df_final, cilove_hodnoty)
 
-                    # Celkový verdikt
                     if eval_rvs["overall_status"] == "PASS":
                         st.success("**CELKOVÝ VERDIKT: ÚSEK VYHOVUJE** – všechna kritéria rakouské metodiky RVS 2005 byla splněna.")
                     elif eval_rvs["overall_status"] == "PARTIAL":
                         st.warning(
-                            "**CELKOVÝ VERDIKT: PODMÍNĚNĚ VYHOVUJE (chybí data předchozího pojezdu)** – "
-                            "všechna plošná kritéria (1–4) jsou splněna, ale v CSV nebyl detekován předchozí pojezd pro ověření konvergence (< 5 %)."
+                            "**CELKOVÝ VERDIKT: PODMÍNĚNĚ VYHOVUJE (chybí data předchozího měřicího pojezdu)** – "
+                            "všechna plošná kritéria (1–4) jsou splněna, ale v CSV nebyl detekován druhý pojezd vpřed pro ověření konvergence (< 5 %)."
                         )
                     else:
                         st.error("**CELKOVÝ VERDIKT: ÚSEK NEVYHOVUJE** – alespoň jedno z kritérií rakouské metodiky RVS 2005 nebylo splněno.")
 
-                    # Tabulka 5 kritérií RVS
                     if eval_rvs["c4_triggered"]:
                         c4_stav = "✅ SPLNĚNO" if eval_rvs["c4_ok"] else "❌ NESPLNĚNO"
                         c4_detail = f"Aktivováno (0,8·MIN ≤ min(MV)={eval_rvs['min_mv']:.1f} ≤ MIN): max(MV) = {eval_rvs['max_mv']:.1f} vs. MAX = {cilove_hodnoty['mv_max']:.1f} ({eval_rvs['pct_le_max']:.1f} % ≤ MAX)"
@@ -926,13 +975,13 @@ if uploaded_file is not None:
                     if eval_rvs["c5_available"]:
                         c5_stav = "✅ SPLNĚNO" if eval_rvs["c5_ok"] else "❌ NESPLNĚNO"
                         c5_detail = (
-                            f"Přírůstek = {eval_rvs['c5_pct_inc']:+.2f} % "
-                            f"(předchozí: {eval_rvs['c5_mean_prev']:.1f} → poslední: {eval_rvs['c5_mean_last']:.1f}; "
-                            f"spárováno {eval_rvs['c5_paired_pct']:.1f} % plochy)"
+                            f"{eval_rvs['c5_pct_inc_per_pass']:+.2f} % / 1 reálný pojezd "
+                            f"(mezi měřeními vpřed {eval_rvs['c5_pct_inc_raw']:+.2f} % za Ø {eval_rvs['c5_avg_delta_passes']:.2f} pojezdů; "
+                            f"{eval_rvs['c5_mean_prev']:.1f} → {eval_rvs['c5_mean_last']:.1f}; spárováno {eval_rvs['c5_paired_pct']:.1f} % plochy)"
                         )
                     else:
                         c5_stav = "⚠️ NELZE OVĚŘIT"
-                        c5_detail = "V datech není žádná buňka s ≥ 2 samostatnými vibračními pojezdy vpřed."
+                        c5_detail = "V datech není žádná buňka s ≥ 2 měřicími pojezdy vpřed."
 
                     df_kriteria = pd.DataFrame([
                         {
@@ -960,18 +1009,24 @@ if uploaded_file is not None:
                             "Výsledek": c4_stav
                         },
                         {
-                            "Kritérium RVS": "5. Konvergence hutnění (přírůstek MV̄ mezi pojezdy < 5 %)",
-                            "Požadavek": "< +5,0 %",
+                            "Kritérium RVS": "5. Konvergence hutnění (přírůstek MV̄ na 1 reálný pojezd < 5 %)",
+                            "Požadavek": "< +5,0 % / pojezd",
                             "Naměřeno": c5_detail,
                             "Výsledek": c5_stav
                         },
                     ])
                     st.dataframe(df_kriteria, hide_index=True, use_container_width=True)
 
-                    if eval_rvs["c5_available"] and eval_rvs["c5_pct_inc"] < -5.0:
+                    if eval_rvs["trailing_rev_pct"] > 5.0:
                         st.info(
-                            f"Geotechnická poznámka: Střední hodnota MV mezi předposledním a posledním pojezdem klesla o "
-                            f"{abs(eval_rvs['c5_pct_inc']):.1f} %. Ověřte, zda nedochází k rozvolňování povrchu (přehutnění) nebo změně vlhkosti."
+                            f"Provozní poznámka (vpřed/vzad): Na **{eval_rvs['trailing_rev_pct']:.1f} %** plochy následoval po posledním měřeném pojezdu vpřed "
+                            f"ještě minimálně jeden vibrační pojezd vzad (vyřazený z tuhosti Kb). Skutečné finální zhutnění je tak na straně bezpečnosti oproti zobrazené mapě."
+                        )
+
+                    if eval_rvs["c5_available"] and eval_rvs["c5_pct_inc_per_pass"] < -5.0:
+                        st.info(
+                            f"Geotechnická poznámka: Přepočtená střední hodnota MV klesla o {abs(eval_rvs['c5_pct_inc_per_pass']):.1f} % / pojezd. "
+                            f"Ověřte, zda nedochází k rozvolňování povrchu (přehutnění) nebo vytlačování okraje."
                         )
 
                     # Rozdělení plochy do 5 pásem RVS
@@ -997,7 +1052,6 @@ if uploaded_file is not None:
                     m4.metric("🟩 MIN – MAX", f"{p_min_me + p_me_max:.1f} %", f"{(len(df_z_min_me)+len(df_z_me_max))*cell_area:.1f} m²", delta_color="off")
                     m5.metric("🟪 > MAX (1,5·MIN)", f"{p_over:.1f} %", f"{len(df_z_over)*cell_area:.1f} m²", delta_color="off")
 
-                    # Upozornění na extrapolaci mimo kalibrovaný rozsah MV
                     extrap_mask = (df_final['kb'] < active_model['mv_min']) | (df_final['kb'] > active_model['mv_max'])
                     extrap_pct = 100.0 * extrap_mask.mean()
                     if extrap_pct > 5.0:
@@ -1006,7 +1060,6 @@ if uploaded_file is not None:
                             f"MV ({active_model['mv_min']:.1f}–{active_model['mv_max']:.1f})."
                         )
 
-                    # Prostorová mapa pásem RVS
                     fig4 = go.Figure()
                     tr_crit = generuj_mrizku_trace(df_z_crit, grid_size, avg_lat, 'rgba(239, 68, 68, 0.92)', 'Turbo', 0, 1, f"MV < 0,8·MIN ({p_crit:.1f} %) – nepřípustné")
                     tr_tol = generuj_mrizku_trace(df_z_tol, grid_size, avg_lat, 'rgba(249, 115, 22, 0.90)', 'Turbo', 0, 1, f"0,8·MIN ≤ MV < MIN ({p_tol:.1f} %) – max. 10 %")
@@ -1031,9 +1084,8 @@ if uploaded_file is not None:
                     fig4.update_xaxes(autorange="reversed")
                     st.plotly_chart(fig4, use_container_width=True)
 
-                    # Distribuční histogram MV se všemi prahy RVS
                     fig_hist = go.Figure()
-                    fig_hist.add_trace(go.Histogram(x=df_final['kb'], nbinsx=40, marker_color='#3b82f6', opacity=0.75, name='Rozdělení MV (poslední pojezd)'))
+                    fig_hist.add_trace(go.Histogram(x=df_final['kb'], nbinsx=40, marker_color='#3b82f6', opacity=0.75, name='Rozdělení MV (poslední pojezd vpřed)'))
                     fig_hist.add_vline(x=cilove_hodnoty['mv_08min'], line_dash="dot", line_color="#dc2626", annotation_text=f"0,8·MIN ({cilove_hodnoty['mv_08min']:.1f})")
                     fig_hist.add_vline(x=cilove_hodnoty['mv_min'], line_dash="dash", line_color="#f97316", annotation_text=f"MIN ({cilove_hodnoty['mv_min']:.1f})")
                     fig_hist.add_vline(x=cilove_hodnoty['mv_me'], line_dash="dash", line_color="#16a34a", annotation_text=f"ME ({cilove_hodnoty['mv_me']:.1f})")
@@ -1041,5 +1093,7 @@ if uploaded_file is not None:
                     fig_hist.add_vline(x=cilove_hodnoty['mv_max'], line_dash="dot", line_color="#7c3aed", annotation_text=f"MAX ({cilove_hodnoty['mv_max']:.1f})")
                     fig_hist.update_layout(title="Distribuce hodnot MV na úseku oproti limitům RVS", xaxis_title="MV (Kb)", yaxis_title="Počet buněk mřížky", height=320, margin=dict(l=20, r=20, t=40, b=30))
                     st.plotly_chart(fig_hist, use_container_width=True)
+        else:
+            st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy vpřed s platnou hodnotou MV).")
     else:
-        st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy vpřed).")
+        st.error("Žádná data neprošla filtrem (Nenalezeny vibrační pojezdy).")
